@@ -138,6 +138,7 @@ var sheet = Draggable.createView({
 			view: tableView,
 			atTopBehavior: 'drag',
 			suppressScrollMomentum: true,
+			topSpring: { enabled: true, maxDistance: 6, duration: 0.32, damping: 0.8 },
 			scrollEnabledByDetent: { collapsed: false, middle: true, expanded: true },
 			dismissThreshold: 120,
 			dismissDetent: 'collapsed'
@@ -285,3 +286,12 @@ mainWindow.add(sheet);
 mainWindow.add(policyButtons);
 
 mainWindow.open();
+
+// Optional native motion participants (4.8.0+):
+// searchCoordinator.attach({ window: mainWindow, host: host, sheet: sheet,
+//   motionDriver: sheet.draggable, contentView: searchControls });
+// The coordinator unregisters itself on detach(); no per-frame JS handler is needed.
+
+// With Ti.SearchSurface 0.3.0+, opt in to header dragging in attach():
+//   motionDriver: sheet.draggable, dragSurfaceEnabled: true
+// Buttons and focused text remain interactive; keep your existing enabled keyboard lock.

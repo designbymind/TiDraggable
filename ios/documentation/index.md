@@ -2,6 +2,26 @@
 
 An enhanced fork of the original [TiDraggable](https://github.com/pec1985/TiDraggable) module by [Pedro](http://twitter.com/pecdev) [Enrique](https://github.com/pec1985), allows for simple creation of "draggable" views.
 
+## New in iOS 4.10.0
+
+External drag surfaces can now opt buttons into vertical sheet dragging with `allowButtonDrags: true`. Taps remain button actions; a recognized vertical drag cancels the action and moves the sheet. Other controls, horizontal gestures and active text editing retain their existing protections.
+
+This version also includes native motion participants, external drag surfaces, follower trajectory/layout corrections, and the scroll-content inset and optional top-spring improvements described below.
+
+## New in iOS 4.7.0
+
+Opt-in `scrollHandoff.topSpring` adds a small overshoot when upward expansion brings the table content to its top boundary, followed by a return to the same inset position. Its duration, damping and maximum travel are independent of the sheet's spring. The native top edge effect stays hidden through both animations. Existing fixed-boundary behavior remains the default.
+
+## Inset Settling Correction
+
+The sheet can expand to the device's top while its inner content settles at `-adjustedContentInset.top`, including the application's configured inset and UIKit's safe-area/navigation-bar adjustment. Native top-offset tracking now runs independently of `detentprogress` listeners and the `setDetent().updateProgress` option, and continues until the post-animation layout is stable.
+
+During expansion, content travels with the sheet until it reaches that inset boundary, then stays there while the sheet continues upward. The content-offset animation shares the sheet's native spring timing rather than chasing it one frame at a time or scrolling into place afterward. The same boundary applies to direct sheet dragging, including when the table's adjusted inset has not yet updated because scrolling is disabled.
+
+On iOS 26 and newer, the coordinated scroll view's native top edge effect is temporarily hidden while the sheet is dragged or changes detents. Its previous visibility is restored after the bounds compensation is removed and layout settles, or when the gesture hands control back to scrolling. Cancellation, configuration changes and teardown also restore the effect. Other edge effects and the application's inset settings are unchanged.
+
+This correction covers animated and non-animated detent changes. Content that was already scrolled is preserved unless the destination's scrolling policy requires it to return to the top. No application inset changes or status-bar taps are required.
+
 ## New in iOS 4.6.0
 
 - Opt-in `scrollHandoff.suppressScrollMomentum` prevents an upward sheet flick from carrying residual momentum into the inner table. The first row retains its navigation-bar and safe-area positioning as the sheet expands.
@@ -9,10 +29,10 @@ An enhanced fork of the original [TiDraggable](https://github.com/pec1985/TiDrag
 - Opt-in `collapsedBounce` adds progressively stronger pull resistance below the collapsed boundary and a native spring-back on release or cancellation. It is ignored while the dismiss policy is selected.
 - The existing detents, follower views, axis locking, and interactive/programmatic detent progress APIs remain available. The new options are disabled or unset by default.
 
-Download the ZIP from the [iOS v4.6.0 release](https://github.com/designbymind/TiDraggable/releases/tag/iOS-v4.6.0), install it into your app or Titanium module directory, then add:
+Use the built `ios/dist/ti.draggable-iphone-4.10.0.zip`, or an archive from [GitHub Releases](https://github.com/designbymind/TiDraggable/releases), and install the matching version into your Titanium module directory. For 4.10.0, add:
 
 ```xml
-<module platform="iphone" version="4.6.0">ti.draggable</module>
+<module platform="iphone" version="4.10.0">ti.draggable</module>
 ```
 
 This iOS package requires Titanium SDK 13.2.0.GA or newer. The 4.6.0 additions apply to iOS; Android source is unchanged.
@@ -264,6 +284,7 @@ sheet.draggable.setConfig('scrollHandoff.suppressScrollMomentum', true);
 - `topTolerance` (`Number`, default `1`) — Content and sheet top-edge tolerance in points.
 - `suppressScrollMomentum` (`Boolean`, default `false`) — When an upward gesture that began inside the scrolling view is owned by the sheet and targets a higher detent, cancels the scrolling view's residual flick momentum and keeps its content at the adjusted top offset. Normal scrolling and deceleration remain unchanged when the scrolling view owns the gesture.
 - `scrollEnabledByDetent` (`Object`, optional) — Maps detent names to scrolling booleans. A `false` entry disables native scrolling and pins the content to its current adjusted top, including during a drag and release from that detent. Scrolling stays disabled until the destination settles; moving into a disabled detent locks it as settling begins. A `true` entry enables scrolling subject to the normal sheet handoff rules. Omitted names use the scrolling state captured before this policy took control.
+- `topSpring` (`Object`, optional) — Adds a small, bounded overshoot when upward animated expansion brings content to its adjusted top boundary. Disabled by default; see below for independent timing and damping.
 - `dismissThreshold` (`Number`, default `120`) — Downward distance required for the `dismiss` policy.
 - `dismissDetent` (`String`) — Named dismissal target. Defaults to the largest configured detent.
 
@@ -272,6 +293,28 @@ With suppression enabled, the adjusted top is recalculated throughout the sheet'
 For example, `scrollEnabledByDetent: { collapsed: false, middle: true, expanded: true }` keeps the table at its adjusted top while collapsed and throughout the transition out of collapsed. The destination's setting takes effect before `detentchange` fires. Update entries at runtime with `sheet.draggable.setConfig('scrollHandoff.scrollEnabledByDetent.collapsed', false)`. Remove the policy with `sheet.draggable.setConfig('scrollHandoff.scrollEnabledByDetent', null)` to restore the original native scrolling state; removing the handoff or gesture also restores it.
 
 The module does not remove the sheet automatically. Handle the `dismiss` event to close, hide, or recycle it after the native motion completes.
+
+### Scroll Content Top Spring
+
+Enable a subtle lift above the usual top boundary followed by a return to the exact same resting position:
+
+```javascript
+sheet.draggable.setConfig('scrollHandoff.topSpring', {
+  enabled: true,
+  maxDistance: 6,
+  duration: 0.32,
+  damping: 0.8
+});
+```
+
+- `enabled` (`Boolean`, default `false`) — Enables the content spring during upward animated detent transitions that reach the top boundary. Applies to both gesture releases and animated `setDetent()` calls, regardless of progress listeners or `updateProgress`.
+- `maxDistance` (`Number`, default `6`, range `0–24`) — Peak upward overshoot in points. Zero produces the existing fixed-boundary behavior.
+- `duration` (`Number`, default `0.32`, range `0.05–3`) — Content spring duration in seconds, beginning when the content reaches its boundary. Independent of `detentDuration`.
+- `damping` (`Number`, default `0.8`, range `0.01–1`) — Content spring damping ratio, independent of `detentDamping`. Lower values allow more recoil; `1` gives one lift and a smooth return. Use `enabled: false` to remove the lift entirely.
+
+Numeric values are clamped to these ranges. The spring animates the coordinated scroll view as a whole; it does not animate individual rows, section headers or footers. Configured insets and the logical top offset remain unchanged, and the final offset is exactly `-adjustedContentInset.top`. Downward transitions, non-animated moves, and content already scrolled away from the top retain their existing behavior.
+
+The native top edge effect remains hidden until both sheet movement and content settling finish. `detentchange` and `detentprogress` still describe the sheet; the content spring may finish afterward. Updating only `detentDuration`/`detentDamping` in `detentchange` does not cancel an active content spring. A new drag, detent transition, handoff/configuration change or teardown cancels the old content animation and restores normal ownership. Disable at runtime with `sheet.draggable.setConfig('scrollHandoff.topSpring.enabled', false)`.
 
 Size the sheet so its bottom edge meets the window bottom at the expanded detent (`height: screenHeight - expandedTop`). Extra offscreen height also enlarges the native scroll view's viewport and can leave its final rows below the visible window.
 
@@ -386,3 +429,37 @@ An object containing the boundaries of the mapped view. Can have the following:
 ## Credits & Notes
 
 The work is largely based on [Pedro](http://twitter.com/pecdev) [Enrique's](https://github.com/pec1985) [TiDraggable](https://github.com/pec1985/TiDraggable) module license under the MIT (V2) license.
+
+## Native motion participants (iOS 4.8.0+)
+
+`view.draggable.addMotionParticipant(participant)` registers a weak native participant; the application must retain its proxy. `removeMotionParticipant(participant)` unregisters it. `synchronizeMotionParticipant(participant)` reapplies the current position or remaining active trajectory. These calls must run on the main thread. Removing the gesture disconnects all participants. Existing followers and sheets without participants retain their current behavior.
+
+This is a native extension contract, not a JavaScript animation callback. A participant implements `tiDraggableMotion:(NSDictionary *)motion`. Each message supplies `driver`, `sheet`, and `phase`: `attach`, `update`, `animate`, `settle`, or `detach`. Position updates include `top` in the sheet's parent coordinates. `animate` also supplies sampled `tops`, normalized `keyTimes`, and the actual native `CAAnimation` timing object. Map these values into your own layer animations, preserving timingFunction, duration, beginTime (converted from the sheet layer), speed and timeOffset. A zero beginTime joins the same pending Core Animation transaction. Clear owned animations on update, settle and detach. Interruption/retargeting starts from the sheet's visible position.
+
+For Ti.SearchSurface 0.2.0+, simply supply `motionDriver: sheet.draggable` to `coordinator.attach(...)`; SearchSurface registers and unregisters itself. Neither module has a link-time dependency on the other. No search UI or navigation-bar behavior is added to Draggable itself.
+
+## Optional external drag surfaces (iOS 4.9.0+)
+
+`view.draggable.addDragSurface({ view: externalView, allowUnfocusedTextInput: false })` adds an independent vertical pan recognizer to a view outside the sheet's ancestor/descendant chain. It feeds the existing native sheet handler; detents, followers, motion participants and release springs remain owned by that handler. `removeDragSurface(externalView)` unregisters it; removing the main gesture unregisters all external surfaces. Registrations use weak view keys and recognizers are explicitly invalidated during teardown.
+
+The surface respects the driver's existing `enabled` setting and rejects horizontal motion, UIControl buttons/scopes and first-responder text editing. Text input is excluded by default. Set `allowUnfocusedTextInput: true` only when a nonediting field should also permit a vertical sheet drag; focus/text selection still disables the whole surface. Normal taps are not delayed; touches are cancelled only after a vertical pan is recognized. The main sheet recognizer's existing scroll policy is unchanged.
+
+For Ti.SearchSurface 0.3.0+, use its `dragSurfaceEnabled: true` attach option alongside `motionDriver: sheet.draggable`. It handles registration and cleanup automatically. Neither module links against the other.
+
+The UIKit policy regression executable is in `ios/tests/drag_surface_test.m`; compile it with `ios/Classes/TiDraggableDragSurface.m` for the iOS simulator, then run it through `xcrun simctl spawn <simulator-id> <executable>`. Actual touch/keyboard/selection feel requires simulator or device interaction testing in addition to these policy checks.
+
+
+### Follower animation correction (iOS 4.9.1)
+
+Follower position and opacity now follow the sheet's actual native spring trajectory. `attachUntil` remains clamped during skipped-detent transitions and rapid interruptions, rather than independently springing between follower endpoints. Existing follower configuration and final positions are unchanged. No JavaScript animation loop is required.
+
+
+### Follower layout handoff correction (iOS 4.9.2)
+
+Sheet and follower target layout positions are persisted when the native spring starts, before a Titanium relayout can restore the previous interactive position. Interrupted releases preserve the visible follower position, and superseded completion callbacks cannot settle an older detent. The existing `attachUntil` clamp and native trajectory mapping remain unchanged.
+
+`ios/tests/follower_handoff.js` (relative to the repository root) is an isolated Titanium runtime fixture. Call its exported `run()` from a test app to exercise parent relayout during collapse and an interrupted release; it reports `[FollowerHandoff]` results without using application data.
+
+## Button drag surfaces (4.10.0)
+
+`view.draggable.addDragSurface({ view: externalView, allowUnfocusedTextInput: true, allowButtonDrags: true })` opts buttons into vertical sheet dragging. The default is `false`. Button taps are delivered on release; a recognized vertical pan cancels the button action. Button tap/hold recognizers yield to vertical intent. Sliders, switches, segmented controls, horizontal motion, first-responder editing and the driver's existing enabled/keyboard locks remain excluded. Removing the surface removes the owned recognizer and its gesture dependencies.

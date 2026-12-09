@@ -39,6 +39,8 @@
 #import "TiViewProxy+ViewProxyExtended.h"
 #import "TiDraggableGesture.h"
 #import "TiDraggableRubberBand.h"
+#import "TiDraggableScrollGeometry.h"
+#import "TiDraggableMotion.h"
 
 static const void *kTiDraggableLockedAxisKey = &kTiDraggableLockedAxisKey;
 static const void *kTiDraggableFollowerInteractionKey = &kTiDraggableFollowerInteractionKey;
@@ -150,6 +152,13 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 - (void)setVerticalPanOwner:(TiDraggableVerticalPanOwner)owner;
 - (CGFloat)topContentOffsetForScrollView:(UIScrollView *)scrollView;
 - (void)pinConfiguredScrollViewToTop;
+- (CGFloat)scrollTopBoundaryForScrollView:(UIScrollView *)scrollView;
+- (void)startScrollTopTracking;
+- (void)stopScrollTopTracking;
+- (void)updateScrollTopFromDisplayLink:(CADisplayLink *)displayLink;
+- (void)synchronizeScrollTopAnimation;
+- (void)hideTopEdgeEffect;
+- (void)restoreTopEdgeEffect;
 - (NSDictionary *)collapsedBounceOptions;
 - (void)suppressConfiguredScrollViewMomentum;
 - (NSArray *)sortedDetents;
@@ -166,21 +175,31 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
              properties:(NSMutableDictionary *)properties;
 - (void)updateFollowersForSheetTop:(CGFloat)sheetTop persistLayout:(BOOL)persistLayout;
 - (void)cancelFollowerAnimations;
+- (void)synchronizeFollowerAnimations;
 - (CGFloat)topForDetentReference:(id)reference found:(BOOL *)found;
 - (void)emitDetentProgressForSheetTop:(CGFloat)sheetTop interactive:(BOOL)interactive;
 - (void)startDetentProgressTracking;
 - (void)stopDetentProgressTracking;
 - (void)updateDetentProgressFromDisplayLink:(CADisplayLink *)displayLink;
 - (void)setConfigValue:(id)value forKeyPath:(NSString *)keyPath;
+- (void)notifyMotionParticipants:(NSString *)phase;
+- (void)disconnectMotionParticipants;
+- (void)clearDragSurfaces;
+- (void)panDetected:(UIPanGestureRecognizer *)panRecognizer;
 
 @end
 
 @implementation TiDraggableGesture
 
+
+
+
 - (id)initWithProxy:(TiViewProxy*)proxy andOptions:(NSDictionary *)options
 {
     if (self = [super init])
     {
+        _motionParticipants = [[NSHashTable weakObjectsHashTable] retain];
+        _dragSurfaces = [[NSMapTable weakToStrongObjectsMapTable] retain];
         _passThroughFollowerViews = [[NSMutableSet alloc] init];
         _lastDetentProgressValues = [[NSMutableDictionary alloc] init];
         self.proxy = proxy;
@@ -225,11 +244,20 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     if ([self.proxy viewReady])
     {
         [self updateFollowersForSheetTop:self.proxy.view.frame.origin.y persistLayout:NO];
+        if ([self.proxy.view.layer animationForKey:@"position"] == nil) [self notifyMotionParticipants:@"update"];
     }
 }
 
 - (void)dealloc
 {
+    [self clearDragSurfaces];
+    [_dragSurfaces release];
+    _dragSurfaces = nil;
+    // Weak registrations need no cross-proxy callbacks during destruction.
+    [_motionParticipants removeAllObjects];
+    [_motionParticipants release];
+    _motionParticipants = nil;
+    [self stopScrollTopTracking];
     [self stopDetentProgressTracking];
 
     for (UIView *view in _passThroughFollowerViews)
@@ -251,8 +279,133 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     [super dealloc];
 }
 
+// Native capability probe used by independent coordinators before opting in.
+- (BOOL)supportsButtonDragSurfaces { return YES; }
+
+// Optional views outside the sheet may begin the same native vertical drag.
+- (void)addDragSurface:(id)args
+{
+    ENSURE_UI_THREAD_1_ARG(args);
+    ENSURE_SINGLE_ARG(args, NSDictionary);
+    id candidate = [args objectForKey:@"view"];
+    UIView *view = [candidate isKindOfClass:[TiViewProxy class]] ? [(TiViewProxy *)candidate view] : candidate;
+    if (![view isKindOfClass:[UIView class]] || [view isDescendantOfView:self.proxy.view] ||
+        [self.proxy.view isDescendantOfView:view])
+    {
+        [NSException raise:NSInvalidArgumentException format:@"A drag surface must be a view outside the sheet's ancestor/descendant chain"];
+    }
+    [self removeDragSurface:view];
+    TiDraggableDragSurface *surface = [[TiDraggableDragSurface alloc] initWithView:view target:self
+        allowUnfocusedTextInput:[TiUtils boolValue:[args objectForKey:@"allowUnfocusedTextInput"] def:NO]];
+    surface.allowsButtonDrags = [TiUtils boolValue:[args objectForKey:@"allowButtonDrags"] def:NO];
+    [_dragSurfaces setObject:surface forKey:view];
+    [surface release];
+}
+
+- (void)removeDragSurface:(id)args
+{
+    ENSURE_UI_THREAD_1_ARG(args);
+    ENSURE_SINGLE_ARG(args, NSObject);
+    UIView *view = [args isKindOfClass:[TiViewProxy class]] ? [(TiViewProxy *)args view] : args;
+    if (![view isKindOfClass:[UIView class]]) return;
+    TiDraggableDragSurface *surface = [_dragSurfaces objectForKey:view];
+    if (_activePan == surface.pan) _activePan = nil;
+    [surface invalidate];
+    [_dragSurfaces removeObjectForKey:view];
+}
+
+- (void)clearDragSurfaces
+{
+    for (TiDraggableDragSurface *surface in [_dragSurfaces objectEnumerator])
+    {
+        if (_activePan == surface.pan) _activePan = nil;
+        [surface invalidate];
+    }
+    [_dragSurfaces removeAllObjects];
+}
+
+- (BOOL)dragSurfaceShouldBegin:(UIPanGestureRecognizer *)pan
+{
+    NSString *axis = [self valueForKey:@"axis"];
+    return [TiUtils boolValue:[self valueForKey:@"enabled"] def:YES] && self.gesture.enabled &&
+        [self.proxy.view.gestureRecognizers containsObject:self.gesture] &&
+        (axis == nil || [axis isEqualToString:@"y"] || [axis isEqualToString:@"xy"]) &&
+        (_activePan == nil || _activePan == pan);
+}
+
+- (void)dragSurfaceDidPan:(UIPanGestureRecognizer *)pan
+{
+    [self panDetected:pan];
+}
+
+// Weak registration avoids sheet -> gesture -> participant -> sheet ownership cycles.
+// The consuming controller owns each participant until it explicitly detaches.
+- (void)addMotionParticipant:(id)args
+{
+    ENSURE_UI_THREAD_1_ARG(args);
+    ENSURE_SINGLE_ARG(args, NSObject);
+    if (![args respondsToSelector:@selector(tiDraggableMotion:)])
+    {
+        [NSException raise:NSInvalidArgumentException format:@"A motion participant must implement tiDraggableMotion:"];
+    }
+    if ([_motionParticipants containsObject:args]) return;
+    [_motionParticipants addObject:args];
+    [(id<TiDraggableMotionParticipant>)args tiDraggableMotion:@{ @"phase": @"attach", @"driver": self, @"sheet": self.proxy }];
+    [self synchronizeMotionParticipant:args];
+}
+
+- (void)removeMotionParticipant:(id)args
+{
+    ENSURE_UI_THREAD_1_ARG(args);
+    ENSURE_SINGLE_ARG(args, NSObject);
+    if (![_motionParticipants containsObject:args]) return;
+    [_motionParticipants removeObject:args];
+    [(id<TiDraggableMotionParticipant>)args tiDraggableMotion:@{ @"phase": @"detach", @"driver": self, @"sheet": self.proxy }];
+}
+
+- (void)disconnectMotionParticipants
+{
+    for (id participant in [_motionParticipants allObjects]) [self removeMotionParticipant:participant];
+}
+
+- (void)synchronizeMotionParticipant:(id)args
+{
+    ENSURE_UI_THREAD_1_ARG(args);
+    ENSURE_SINGLE_ARG(args, NSObject);
+    if (![_motionParticipants containsObject:args] || ![self.proxy viewReady]) return;
+    NSDictionary *trajectory = TiDraggableMotionTrajectory(self.proxy.view.layer);
+    NSMutableDictionary *motion = [NSMutableDictionary dictionaryWithDictionary:trajectory ?: @{}];
+    [motion addEntriesFromDictionary:@{ @"phase": trajectory ? @"animate" : @"update", @"driver": self, @"sheet": self.proxy }];
+    if (!trajectory) motion[@"top"] = @(self.proxy.view.frame.origin.y);
+    [(id<TiDraggableMotionParticipant>)args tiDraggableMotion:motion];
+}
+
+- (void)notifyMotionParticipants:(NSString *)phase
+{
+    if (_motionParticipants.count == 0 || ![self.proxy viewReady]) return;
+    NSDictionary *motion = @{ @"phase": phase, @"driver": self, @"sheet": self.proxy, @"top": @(self.proxy.view.frame.origin.y) };
+    for (id<TiDraggableMotionParticipant> participant in [_motionParticipants allObjects]) [participant tiDraggableMotion:motion];
+}
+
 - (void)setConfig:(id)args
 {
+    // Applications commonly tune the next sheet spring in detentchange. These
+    // values do not change the active table spring or require new coordination.
+    if (_scrollTopSpringEndTime > 0.0)
+    {
+        NSArray *keys = [args isKindOfClass:[NSDictionary class]] ? [args allKeys] :
+            ([args isKindOfClass:[NSArray class]] && [args count] >= 2 ? @[[args objectAtIndex:0]] : @[]);
+        BOOL onlySheetTiming = keys.count > 0;
+        for (id key in keys)
+            if (![key isEqual:@"detentDuration"] && ![key isEqual:@"detentDamping"]) onlySheetTiming = NO;
+        if (onlySheetTiming)
+        {
+            if ([args isKindOfClass:[NSDictionary class]]) [self setValuesForKeysWithDictionary:args];
+            else [self setConfigValue:[args objectAtIndex:1] forKeyPath:[args objectAtIndex:0]];
+            return;
+        }
+    }
+    [self stopScrollTopTracking];
     _isSuppressingScrollMomentum = NO;
     BOOL didUpdateConfig = NO;
 
@@ -398,6 +551,9 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 // CREDIT: https://github.com/mikefogg/TiDraggable/commit/bebd0ddd2836faa08e86f08619b7503977ecc5b0
 - (void)removeGesture:(id)args
 {
+    [self clearDragSurfaces];
+    [self disconnectMotionParticipants];
+    [self stopScrollTopTracking];
     _isSuppressingScrollMomentum = NO;
     [self restoreScrollEnabled];
     BOOL gestureIsAttached = [self.proxy.view.gestureRecognizers containsObject:self.gesture];
@@ -468,6 +624,8 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         [self cancelFollowerAnimations];
     }
 
+    if (panRecognizer.state == UIGestureRecognizerStateBegan) _activePan = panRecognizer;
+
     CGFloat sheetTopBeforeUpdate = self.proxy.view.frame.origin.y;
 
     CGPoint translation = [panRecognizer translationInView:self.proxy.view];
@@ -479,6 +637,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 
     if ([panRecognizer state] == UIGestureRecognizerStateBegan)
     {
+        [self stopScrollTopTracking];
         _isSuppressingScrollMomentum = NO;
         [_scrollPolicyTargetDetentName release];
         _scrollPolicyTargetDetentName = nil;
@@ -491,7 +650,8 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         _collapsedPullDistance = collapsedBounce != nil
             ? TiDraggableRubberBandPull(MAX(0.0f, touchStart.y - maxTop), bounceLimit, bounceResistance) : 0.0f;
         _coordinatedScrollView = [self configuredScrollView];
-        _gestureBeganInCoordinatedScrollView = [self gestureBeganInsideScrollView:_coordinatedScrollView recognizer:panRecognizer];
+        _gestureBeganInCoordinatedScrollView = panRecognizer == self.gesture &&
+            [self gestureBeganInsideScrollView:_coordinatedScrollView recognizer:panRecognizer];
         _verticalPanOwner = TiDraggableVerticalPanOwnerNone;
         objc_setAssociatedObject(self, kTiDraggableLockedAxisKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
@@ -585,6 +745,8 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 
     if (!scrollViewOwnsThisUpdate)
     {
+        if ([detents count] > 0 && updateYLayout && fabs(tmpTranslationY) > 0.001f)
+            [self hideTopEdgeEffect];
         LayoutConstraint* layoutProperties = [self.proxy layoutProperties];
 
         if (updateXLayout)
@@ -615,6 +777,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         }
 
         [self updateFollowersForSheetTop:self.proxy.view.frame.origin.y persistLayout:YES];
+        [self notifyMotionParticipants:@"update"];
 
         CGFloat sheetTop = self.proxy.view.frame.origin.y;
         if ([panRecognizer state] == UIGestureRecognizerStateChanged &&
@@ -696,6 +859,10 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
                                                                           properties:tiProps];
     }
 
+    if ((gestureState == UIGestureRecognizerStateEnded || gestureState == UIGestureRecognizerStateCancelled ||
+         gestureState == UIGestureRecognizerStateFailed) && !nativeReleaseHandled && _scrollTopDisplayLink == nil)
+        [self restoreTopEdgeEffect];
+
     if (gestureState == UIGestureRecognizerStateEnded || gestureState == UIGestureRecognizerStateCancelled)
     {
         [tiProps setObject:[NSNumber numberWithBool:nativeReleaseHandled] forKey:@"nativeReleaseHandled"];
@@ -726,6 +893,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         _gestureBeganInCoordinatedScrollView = NO;
         _verticalPanOwner = TiDraggableVerticalPanOwnerNone;
         _collapsedPullDistance = 0.0f;
+        if (_activePan == panRecognizer) _activePan = nil;
     }
 }
 
@@ -894,7 +1062,10 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     _scrollingDisabledForDetent = NO;
     if (_managesScrollEnabled)
     {
+        BOOL wasPinning = _isPinningScrollView;
+        _isPinningScrollView = YES;
         _observedScrollView.scrollEnabled = _originalScrollEnabled;
+        _isPinningScrollView = wasPinning;
         _managesScrollEnabled = NO;
     }
 }
@@ -967,6 +1138,8 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         return;
     }
 
+    [self stopScrollTopTracking];
+
     _isSuppressingScrollMomentum = NO;
     [self restoreScrollEnabled];
 
@@ -996,11 +1169,11 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 {
     if (context == kTiDraggableContentOffsetContext)
     {
-        UIGestureRecognizerState state = self.gesture.state;
+        UIGestureRecognizerState state = (_activePan ?: self.gesture).state;
         BOOL gestureIsActive = state == UIGestureRecognizerStateBegan || state == UIGestureRecognizerStateChanged;
 
         if (((gestureIsActive && _verticalPanOwner == TiDraggableVerticalPanOwnerSheet) ||
-             _isSuppressingScrollMomentum || _scrollingDisabledForDetent) && !_isPinningScrollView)
+             _isSuppressingScrollMomentum || _scrollingDisabledForDetent || _scrollTopDisplayLink != nil) && !_isPinningScrollView)
         {
             [self pinConfiguredScrollViewToTop];
         }
@@ -1066,6 +1239,18 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     return -scrollView.adjustedContentInset.top;
 }
 
+- (CGFloat)scrollTopBoundaryForScrollView:(UIScrollView *)scrollView
+{
+    if (scrollView.window == nil || scrollView.contentInsetAdjustmentBehavior == UIScrollViewContentInsetAdjustmentNever)
+        return CGFLOAT_MAX;
+    UIResponder *responder = self.proxy.view;
+    while (responder != nil && ![responder isKindOfClass:[UIViewController class]]) responder = responder.nextResponder;
+    if (responder == nil) return CGFLOAT_MAX;
+    UIView *hostView = [(UIViewController *)responder view];
+    return [hostView convertPoint:CGPointMake(hostView.bounds.origin.x, hostView.bounds.origin.y + hostView.safeAreaInsets.top)
+                          toView:scrollView.window].y;
+}
+
 - (void)pinConfiguredScrollViewToTop
 {
     UIScrollView *scrollView = _coordinatedScrollView ?: _observedScrollView;
@@ -1076,6 +1261,59 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     }
 
     CGFloat topOffset = [self topContentOffsetForScrollView:scrollView];
+    CGFloat visibleOffset = topOffset;
+
+    if (scrollView.window != nil && (_scrollTopDisplayLink != nil || _scrollingDisabledForDetent ||
+        _verticalPanOwner == TiDraggableVerticalPanOwnerSheet || _isSuppressingScrollMomentum))
+    {
+        CGFloat boundary = _scrollTopDisplayLink != nil ? _scrollTopBoundary : [self scrollTopBoundaryForScrollView:scrollView];
+        CGFloat viewportTop = [scrollView convertPoint:scrollView.bounds.origin toView:scrollView.window].y;
+        CGFloat automaticInset = scrollView.adjustedContentInset.top - scrollView.contentInset.top;
+        if (automaticInset > 0.01f)
+        {
+            boundary = MIN(boundary, viewportTop + automaticInset);
+        }
+        if (_scrollTopDisplayLink != nil) _scrollTopBoundary = boundary;
+        if (boundary != CGFLOAT_MAX)
+        {
+            CALayer *presentation = (CALayer *)self.proxy.view.layer.presentationLayer;
+            CGFloat visibleDelta = _scrollTopDisplayLink != nil && presentation != nil &&
+                [self.proxy.view.layer animationForKey:@"position"] != nil
+                ? presentation.frame.origin.y - self.proxy.view.frame.origin.y : 0.0f;
+            visibleOffset = TiDraggableTopOffsetForVisibleViewport(scrollView.contentInset.top,
+                boundary, viewportTop + visibleDelta);
+        }
+
+        // UIKit can implicitly animate the scroll bounds inside the sheet's spring.
+        // That second animation must not compete with the visible-position clamp.
+        for (NSString *key in scrollView.layer.animationKeys)
+        {
+            if ([key isEqualToString:@"bounds"] || [key hasPrefix:@"bounds.origin"])
+            {
+                [scrollView.layer removeAnimationForKey:key];
+            }
+        }
+        if (!_scrollTopSynchronized)
+        {
+            if (fabs(visibleOffset - topOffset) > 0.01f)
+            {
+                // Keep UIKit's model offset valid while its inset is stale. Only
+                // the rendered content anticipates the safe-area intersection.
+                CABasicAnimation *hold = [CABasicAnimation animationWithKeyPath:@"bounds.origin"];
+                hold.fromValue = hold.toValue = [NSValue valueWithCGPoint:CGPointMake(scrollView.contentOffset.x, visibleOffset)];
+                hold.duration = 0.0;
+                hold.fillMode = kCAFillModeBoth;
+                hold.removedOnCompletion = NO;
+                [scrollView.layer addAnimation:hold forKey:@"ti.draggable.scrollTop"];
+                _scrollTopHasOverride = YES;
+            }
+            else if (_scrollTopHasOverride)
+            {
+                [scrollView.layer removeAnimationForKey:@"ti.draggable.scrollTop"];
+                _scrollTopHasOverride = NO;
+            }
+        }
+    }
 
     if (fabs(scrollView.contentOffset.y - topOffset) <= 0.01f)
     {
@@ -1085,8 +1323,216 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     CGPoint contentOffset = scrollView.contentOffset;
     contentOffset.y = topOffset;
     _isPinningScrollView = YES;
-    [scrollView setContentOffset:contentOffset animated:NO];
+    [UIView performWithoutAnimation:^{
+        [scrollView setContentOffset:contentOffset animated:NO];
+    }];
     _isPinningScrollView = NO;
+}
+
+- (void)startScrollTopTracking
+{
+    [self stopScrollTopTracking];
+    [self hideTopEdgeEffect];
+    _scrollTopLastInset = CGFLOAT_MAX;
+    _scrollTopBoundary = [self scrollTopBoundaryForScrollView:_observedScrollView];
+    // A disabled scroll view can retain its old adjusted inset until it is
+    // re-enabled. Resolve the host's stable safe-area edge before the sheet moves.
+    _scrollTopDisplayLink = [[CADisplayLink displayLinkWithTarget:self selector:@selector(updateScrollTopFromDisplayLink:)] retain];
+    [_scrollTopDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [self pinConfiguredScrollViewToTop];
+}
+
+- (void)stopScrollTopTracking
+{
+    if (_scrollTopHasOverride)
+    {
+        [_observedScrollView.layer removeAnimationForKey:@"ti.draggable.scrollTop"];
+    }
+    _scrollTopHasOverride = NO;
+    _scrollTopSynchronized = NO;
+    [_scrollTopDisplayLink invalidate];
+    [_scrollTopDisplayLink release];
+    _scrollTopDisplayLink = nil;
+    _scrollTopAwaitingLayout = NO;
+    _scrollTopStableFrames = 0;
+    _scrollTopSpringEndTime = 0.0;
+    [self restoreTopEdgeEffect];
+}
+
+- (void)hideTopEdgeEffect
+{
+    if (@available(iOS 26.0, *))
+    {
+        UIScrollView *scrollView = _observedScrollView;
+        if (_edgeEffectScrollView == scrollView) return;
+        [self restoreTopEdgeEffect];
+        if (scrollView == nil) return;
+        _edgeEffectScrollView = [scrollView retain];
+        _edgeEffectWasHidden = scrollView.topEdgeEffect.hidden;
+        scrollView.topEdgeEffect.hidden = YES;
+    }
+}
+
+- (void)restoreTopEdgeEffect
+{
+    if (@available(iOS 26.0, *))
+    {
+        if (_edgeEffectScrollView != nil)
+            _edgeEffectScrollView.topEdgeEffect.hidden = _edgeEffectWasHidden;
+    }
+    [_edgeEffectScrollView release];
+    _edgeEffectScrollView = nil;
+}
+
+- (void)updateScrollTopFromDisplayLink:(CADisplayLink *)displayLink
+{
+    if (displayLink != _scrollTopDisplayLink) return;
+    if (![self.proxy viewReady] || _observedScrollView == nil || self.proxy.view.window == nil ||
+        (_scrollTopAwaitingLayout && _observedScrollView.dragging))
+    {
+        [self stopScrollTopTracking];
+        return;
+    }
+
+    if (!_scrollTopSynchronized && !_scrollTopAwaitingLayout) [self synchronizeScrollTopAnimation];
+
+    // UIKit may update adjustedContentInset after the animation completion,
+    // especially when scrolling is re-enabled by the destination policy.
+    [self.proxy.view.superview layoutIfNeeded];
+    [self.proxy.view layoutIfNeeded];
+    [_observedScrollView layoutIfNeeded];
+    CGFloat inset = _observedScrollView.adjustedContentInset.top;
+    BOOL wasAtTop = fabs(_observedScrollView.contentOffset.y + inset) <= 0.01f;
+    [self pinConfiguredScrollViewToTop];
+    if (_scrollTopAwaitingLayout)
+    {
+        _scrollTopStableFrames = fabs(inset - _scrollTopLastInset) <= 0.01f && wasAtTop
+            ? _scrollTopStableFrames + 1 : 0;
+    }
+    _scrollTopLastInset = inset;
+    if (_scrollTopAwaitingLayout && _scrollTopStableFrames >= 2 && CACurrentMediaTime() >= _scrollTopSpringEndTime)
+    {
+        [self stopScrollTopTracking];
+    }
+}
+
+- (void)synchronizeScrollTopAnimation
+{
+    if (_scrollTopDisplayLink == nil || _observedScrollView == nil) return;
+    CAAnimation *animation = [self.proxy.view.layer animationForKey:@"position"];
+    if (![animation isKindOfClass:[CASpringAnimation class]] || _scrollTopBoundary == CGFLOAT_MAX) return;
+    CASpringAnimation *spring = (CASpringAnimation *)animation;
+    if (spring.duration <= 0.0 || spring.mass <= 0.0 || spring.stiffness <= 0.0 ||
+        ![spring.fromValue isKindOfClass:[NSValue class]] || ![spring.toValue isKindOfClass:[NSValue class]]) return;
+
+    UIScrollView *scrollView = _observedScrollView;
+    CGFloat from = [(NSValue *)spring.fromValue CGPointValue].y;
+    CGFloat to = [(NSValue *)spring.toValue CGPointValue].y;
+    CGFloat viewportTop = [scrollView convertPoint:scrollView.bounds.origin toView:scrollView.window].y;
+    CGFloat modelPosition = spring.additive ? 0.0f : self.proxy.view.layer.position.y;
+    CGFloat inset = scrollView.contentInset.top;
+    _scrollTopSynchronizedOffset = TiDraggableTopOffsetForVisibleViewport(inset, _scrollTopBoundary, viewportTop);
+
+    id handoff = [self valueForKey:@"scrollHandoff"];
+    id topSpring = [handoff isKindOfClass:[NSDictionary class]] ? [handoff objectForKey:@"topSpring"] : nil;
+    BOOL enablesTopSpring = [topSpring isKindOfClass:[NSDictionary class]] &&
+        [TiUtils boolValue:[topSpring objectForKey:@"enabled"] def:NO] && from > to + 0.01f &&
+        viewportTop <= _scrollTopBoundary;
+    NSTimeInterval arrival = -1.0;
+    CGFloat previousTop = viewportTop + from - modelPosition;
+    if (enablesTopSpring && previousTop <= _scrollTopBoundary) arrival = 0.0;
+
+    NSUInteger samples = MIN(2400, MAX(2, (NSUInteger)ceil(spring.duration * 240.0)));
+    NSMutableArray *values = [NSMutableArray arrayWithCapacity:samples + 1];
+    NSMutableArray *times = [NSMutableArray arrayWithCapacity:samples + 1];
+    for (NSUInteger index = 0; index <= samples; index++)
+    {
+        double fraction = (double)index / samples;
+        double position = TiDraggableSpringPosition(from, to, spring.mass, spring.stiffness,
+            spring.damping, spring.initialVelocity, fraction * spring.duration);
+        CGFloat visibleTop = viewportTop + position - modelPosition;
+        if (enablesTopSpring && arrival < 0.0 && visibleTop <= _scrollTopBoundary)
+        {
+            double crossing = (previousTop - _scrollTopBoundary) / MAX(0.000001, previousTop - visibleTop);
+            arrival = ((double)index - 1.0 + crossing) * spring.duration / samples;
+        }
+        previousTop = visibleTop;
+        CGFloat offset = index == samples ? _scrollTopSynchronizedOffset
+            : TiDraggableTopOffsetForVisibleViewport(inset, _scrollTopBoundary, viewportTop + position - modelPosition);
+        [values addObject:[NSValue valueWithCGPoint:CGPointMake(scrollView.contentOffset.x, offset)]];
+        [times addObject:@(fraction)];
+    }
+
+    CAKeyframeAnimation *contentAnimation = [CAKeyframeAnimation animationWithKeyPath:@"bounds.origin"];
+    contentAnimation.values = values;
+    contentAnimation.keyTimes = times;
+    contentAnimation.duration = spring.duration;
+    contentAnimation.beginTime = spring.beginTime > 0.0
+        ? [scrollView.layer convertTime:spring.beginTime fromLayer:self.proxy.view.layer] : 0.0;
+    contentAnimation.timingFunction = spring.timingFunction;
+    contentAnimation.speed = spring.speed;
+    contentAnimation.timeOffset = spring.timeOffset;
+    contentAnimation.fillMode = kCAFillModeBoth;
+    contentAnimation.removedOnCompletion = NO;
+    _scrollTopSynchronized = YES;
+    _scrollTopHasOverride = YES;
+    [self pinConfiguredScrollViewToTop];
+    if (enablesTopSpring && arrival >= 0.0)
+    {
+        if (spring.timingFunction != nil)
+        {
+            float first[2], second[2];
+            [spring.timingFunction getControlPointAtIndex:1 values:first];
+            [spring.timingFunction getControlPointAtIndex:2 values:second];
+            arrival = spring.duration * TiDraggableTimeForProgress(arrival / spring.duration,
+                first[0], first[1], second[0], second[1]);
+        }
+        CGFloat distance = [TiUtils doubleValue:[topSpring objectForKey:@"maxDistance"] def:6.0];
+        NSTimeInterval duration = [TiUtils doubleValue:[topSpring objectForKey:@"duration"] def:0.32];
+        CGFloat damping = [TiUtils doubleValue:[topSpring objectForKey:@"damping"] def:0.8];
+        distance = isfinite(distance) ? MIN(24.0, MAX(0.0, distance)) : 6.0;
+        duration = isfinite(duration) ? MIN(3.0, MAX(0.05, duration)) : 0.32;
+        damping = isfinite(damping) ? MIN(1.0, MAX(0.01, damping)) : 0.8;
+        if (distance > 0.0)
+        {
+            // Composite a whole-scroll-view offset with the existing clamp.
+            // UIKit's logical content offset and inset stay valid throughout.
+            NSUInteger bounceSamples = MAX(2, (NSUInteger)ceil(duration * 240.0));
+            NSMutableArray *bounceValues = [NSMutableArray arrayWithCapacity:bounceSamples + 1];
+            for (NSUInteger index = 0; index <= bounceSamples; index++)
+            {
+                CGFloat offset = TiDraggableTopSpringOffset(distance, duration, damping,
+                    (double)index * duration / bounceSamples);
+                [bounceValues addObject:[NSValue valueWithCGPoint:CGPointMake(0.0, offset)]];
+            }
+            CAKeyframeAnimation *bounce = [CAKeyframeAnimation animationWithKeyPath:@"bounds.origin"];
+            bounce.values = bounceValues;
+            bounce.additive = YES;
+            bounce.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+            bounce.beginTime = arrival;
+            bounce.duration = duration;
+            bounce.fillMode = kCAFillModeBoth;
+            bounce.removedOnCompletion = NO;
+            CAAnimationGroup *group = [CAAnimationGroup animation];
+            group.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+            group.beginTime = contentAnimation.beginTime;
+            group.speed = contentAnimation.speed;
+            group.timeOffset = contentAnimation.timeOffset;
+            group.duration = MAX(spring.duration, arrival + duration);
+            group.fillMode = kCAFillModeBoth;
+            group.removedOnCompletion = NO;
+            contentAnimation.beginTime = 0.0;
+            contentAnimation.speed = 1.0;
+            contentAnimation.timeOffset = 0.0;
+            group.animations = @[contentAnimation, bounce];
+            CFTimeInterval start = group.beginTime > 0.0
+                ? [scrollView.layer convertTime:group.beginTime toLayer:nil] : CACurrentMediaTime();
+            _scrollTopSpringEndTime = start + MAX(0.0, group.duration - group.timeOffset) / MAX(0.01f, group.speed);
+            [scrollView.layer addAnimation:group forKey:@"ti.draggable.scrollTop"];
+            return;
+        }
+    }
+    [scrollView.layer addAnimation:contentAnimation forKey:@"ti.draggable.scrollTop"];
 }
 
 - (NSDictionary *)collapsedBounceOptions
@@ -1212,6 +1658,8 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     }
 
     _verticalPanOwner = owner;
+    if (owner == TiDraggableVerticalPanOwnerScrollView && _scrollTopDisplayLink == nil)
+        [self restoreTopEdgeEffect];
     TiViewProxy *panningProxy = self.proxy;
 
     if (![panningProxy _hasListeners:@"handoff"])
@@ -1420,11 +1868,6 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         return;
     }
 
-    if (_isSuppressingScrollMomentum || _scrollingDisabledForDetent)
-    {
-        [self pinConfiguredScrollViewToTop];
-    }
-
     CALayer *presentationLayer = (CALayer *)[self.proxy.view.layer presentationLayer];
     if (presentationLayer != nil)
     {
@@ -1600,16 +2043,44 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         return;
     }
 
+    UIView *view = self.proxy.view;
+    if ((_scrollTopDisplayLink != nil || _motionParticipants.count > 0 ||
+         ([[self valueForKey:@"followers"] isKindOfClass:[NSArray class]] && [[self valueForKey:@"followers"] count] > 0)) && [view.layer animationForKey:@"position"] != nil)
+    {
+        // Retarget from the visible frame, just as a new pan does. Reusing the
+        // old additive position spring can desynchronize the content animation.
+        CALayer *visibleLayer = (CALayer *)view.layer.presentationLayer;
+        CGRect visibleFrame = visibleLayer != nil ? visibleLayer.frame : view.frame;
+        _detentProgressTrackingGeneration++;
+        [self stopDetentProgressTracking];
+        [self stopScrollTopTracking];
+        view.frame = visibleFrame;
+        for (NSString *key in view.layer.animationKeys)
+        {
+            if ([key hasPrefix:@"position"]) [view.layer removeAnimationForKey:key];
+        }
+        [self cancelFollowerAnimations];
+        [self persistCurrentViewPositionUpdatingX:NO updatingY:YES];
+        [self notifyMotionParticipants:@"update"];
+    }
+
     [_scrollPolicyTargetDetentName release];
     _scrollPolicyTargetDetentName = [[detent objectForKey:@"name"] copy];
     [self updateDetentScrollPolicy];
+
+    BOOL keepsScrollAtTop = _observedScrollView != nil &&
+        (_scrollTopDisplayLink != nil || _isSuppressingScrollMomentum || _scrollingDisabledForDetent ||
+         (_gestureBeganInCoordinatedScrollView && _verticalPanOwner == TiDraggableVerticalPanOwnerSheet) ||
+         _observedScrollView.contentOffset.y <= [self topContentOffsetForScrollView:_observedScrollView] + 1.0f);
+    if (keepsScrollAtTop) [self startScrollTopTracking];
+    else [self stopScrollTopTracking];
+    [self hideTopEdgeEffect];
 
     [self stopDetentProgressTracking];
     _detentProgressTrackingGeneration++;
     NSUInteger progressTrackingGeneration = _detentProgressTrackingGeneration;
     BOOL shouldTrackProgress = updateProgress;
 
-    UIView *view = self.proxy.view;
     CGFloat targetTop = [[detent objectForKey:@"top"] floatValue];
     CGPoint targetCenter = view.center;
     targetCenter.y = targetTop + view.frame.size.height / 2.0f;
@@ -1637,15 +2108,20 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 
     void (^animations)(void) = ^{
         view.center = targetCenter;
-        if (_isSuppressingScrollMomentum || _scrollingDisabledForDetent)
+        // Persist both model targets before any relayout. Otherwise Titanium can
+        // expose the last interactive (middle) position when Core Animation ends.
+        [self.proxy layoutProperties]->top = TiDimensionDip(targetTop);
+        [self updateFollowersForSheetTop:targetTop persistLayout:YES];
+        if (keepsScrollAtTop)
         {
             [view layoutIfNeeded];
             [self pinConfiguredScrollViewToTop];
         }
-        [self updateFollowersForSheetTop:targetTop persistLayout:NO];
     };
 
     void (^completion)(BOOL) = ^(BOOL finished) {
+        // A replaced release must not persist layout or emit a stale detent.
+        if (progressTrackingGeneration != _detentProgressTrackingGeneration) return;
         if (shouldTrackProgress && progressTrackingGeneration == _detentProgressTrackingGeneration)
         {
             [self stopDetentProgressTracking];
@@ -1664,6 +2140,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
             if (progressTrackingGeneration == _detentProgressTrackingGeneration)
             {
                 _isSuppressingScrollMomentum = NO;
+                [self stopScrollTopTracking];
                 [_scrollPolicyTargetDetentName release];
                 _scrollPolicyTargetDetentName = nil;
                 [self updateDetentScrollPolicy];
@@ -1671,7 +2148,10 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
             return;
         }
 
-        [self persistCurrentViewPositionUpdatingX:NO updatingY:YES];
+        [UIView performWithoutAnimation:^{
+            [self updateFollowersForSheetTop:targetTop persistLayout:YES];
+            [self persistCurrentViewPositionUpdatingX:NO updatingY:YES];
+        }];
         if (progressTrackingGeneration == _detentProgressTrackingGeneration)
         {
             [_scrollPolicyDetentName release];
@@ -1687,7 +2167,20 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
             [self pinConfiguredScrollViewToTop];
             _isSuppressingScrollMomentum = NO;
         }
-        [self updateFollowersForSheetTop:targetTop persistLayout:YES];
+        if (keepsScrollAtTop && progressTrackingGeneration == _detentProgressTrackingGeneration &&
+            _scrollTopDisplayLink != nil)
+        {
+            [view.superview layoutIfNeeded];
+            [view layoutIfNeeded];
+            [self pinConfiguredScrollViewToTop];
+            _scrollTopAwaitingLayout = YES;
+            _scrollTopStableFrames = 0;
+        }
+        if (progressTrackingGeneration == _detentProgressTrackingGeneration && _scrollTopDisplayLink == nil)
+            [self restoreTopEdgeEffect];
+        if (progressTrackingGeneration == _detentProgressTrackingGeneration)
+            [self updateFollowersForSheetTop:targetTop persistLayout:YES];
+        if (progressTrackingGeneration == _detentProgressTrackingGeneration) [self notifyMotionParticipants:@"settle"];
         [eventProperties setObject:[TiUtils pointToDictionary:view.center] forKey:@"center"];
 
         if ([self.proxy _hasListeners:@"detentchange"])
@@ -1720,6 +2213,13 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                      animations:animations
                      completion:completion];
+    [self synchronizeFollowerAnimations];
+    if (_motionParticipants.count > 0)
+    {
+        // Added before the same Core Animation transaction commits.
+        for (id participant in [_motionParticipants allObjects]) [self synchronizeMotionParticipant:participant];
+    }
+    if (keepsScrollAtTop) [self synchronizeScrollTopAnimation];
 }
 
 - (void)updateFollowersForSheetTop:(CGFloat)sheetTop persistLayout:(BOOL)persistLayout
@@ -1772,7 +2272,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         BOOL foundAttachDetent = NO;
         CGFloat attachTop = [self topForDetentReference:[follower objectForKey:@"attachUntil"] found:&foundAttachDetent];
         // Below attachUntil the follower tracks 1:1; above it the follower is clamped.
-        CGFloat anchorTop = foundAttachDetent ? MAX(sheetTop, attachTop) : sheetTop;
+        CGFloat anchorTop = TiDraggableFollowerAnchor(sheetTop, foundAttachDetent, attachTop);
         id gapValue = [follower objectForKey:@"gap"];
         CGFloat offset = gapValue != nil
             ? -[TiUtils floatValue:gapValue def:12.0f]
@@ -1798,8 +2298,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 
             if (foundVisibleDetent && foundHiddenDetent && fabs(hiddenTop - visibleTop) > 0.5f)
             {
-                CGFloat progress = (sheetTop - visibleTop) / (hiddenTop - visibleTop);
-                progress = MIN(1.0f, MAX(0.0f, progress));
+                CGFloat progress = TiDraggableFollowerFadeProgress(sheetTop, visibleTop, hiddenTop);
                 CGFloat visibleAlpha = [TiUtils floatValue:[follower objectForKey:@"visibleAlpha"] def:1.0f];
                 CGFloat hiddenAlpha = [TiUtils floatValue:[follower objectForKey:@"hiddenAlpha"] def:0.0f];
                 CGFloat alpha = visibleAlpha + (hiddenAlpha - visibleAlpha) * progress;
@@ -1834,6 +2333,74 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
     [_passThroughFollowerViews setSet:activePassThroughViews];
 }
 
+// A clamped follower is a piecewise function of sheet position, not an independent
+// spring between follower endpoints. Map the actual sheet spring before its native
+// transaction commits so skipped detents and interruptions share the same timeline.
+- (void)synchronizeFollowerAnimations
+{
+    NSDictionary *motion = TiDraggableMotionTrajectory(self.proxy.view.layer);
+    NSArray *tops = motion[@"tops"];
+    NSArray *followers = [self valueForKey:@"followers"];
+    if (tops.count < 2 || ![followers isKindOfClass:[NSArray class]]) return;
+    CAAnimation *timing = motion[@"animation"];
+    for (id entry in followers)
+    {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *follower = entry;
+        TiViewProxy *proxy = follower[@"view"];
+        if (![proxy isKindOfClass:[TiViewProxy class]] || ![proxy viewReady]) continue;
+        CALayer *layer = proxy.view.layer;
+        BOOL foundAttach = NO;
+        CGFloat attachTop = [self topForDetentReference:follower[@"attachUntil"] found:&foundAttach];
+        CGFloat targetTop = [motion[@"top"] doubleValue];
+        CGFloat targetAnchor = TiDraggableFollowerAnchor(targetTop, foundAttach, attachTop);
+        NSArray *fade = follower[@"fadeBetween"];
+        BOOL foundVisible = NO, foundHidden = NO;
+        CGFloat visibleTop = 0, hiddenTop = 0;
+        if ([fade isKindOfClass:[NSArray class]] && fade.count >= 2)
+        {
+            visibleTop = [self topForDetentReference:fade[0] found:&foundVisible];
+            hiddenTop = [self topForDetentReference:fade[1] found:&foundHidden];
+        }
+        BOOL fades = foundVisible && foundHidden && fabs(hiddenTop - visibleTop) > 0.5f;
+        CGFloat visibleAlpha = [TiUtils floatValue:follower[@"visibleAlpha"] def:1.0f];
+        CGFloat hiddenAlpha = [TiUtils floatValue:follower[@"hiddenAlpha"] def:0.0f];
+        NSMutableArray *positions = [NSMutableArray arrayWithCapacity:tops.count];
+        NSMutableArray *opacities = [NSMutableArray arrayWithCapacity:tops.count];
+        for (NSNumber *sample in tops)
+        {
+            CGFloat top = sample.doubleValue;
+            CGFloat anchor = TiDraggableFollowerAnchor(top, foundAttach, attachTop);
+            CGPoint position = layer.position;
+            position.y += anchor - targetAnchor;
+            [positions addObject:[NSValue valueWithCGPoint:position]];
+            if (fades)
+            {
+                CGFloat progress = TiDraggableFollowerFadeProgress(top, visibleTop, hiddenTop);
+                [opacities addObject:@(visibleAlpha + (hiddenAlpha - visibleAlpha) * progress)];
+            }
+        }
+        // Replace UIKit's endpoint-only interpolation with the mapped trajectory.
+        [layer removeAnimationForKey:@"position"];
+        if (fades) [layer removeAnimationForKey:@"opacity"];
+        NSArray *paths = fades ? @[@"position", @"opacity"] : @[@"position"];
+        for (NSString *keyPath in paths)
+        {
+            CAKeyframeAnimation *animation = [CAKeyframeAnimation animationWithKeyPath:keyPath];
+            animation.values = [keyPath isEqualToString:@"position"] ? positions : opacities;
+            animation.keyTimes = motion[@"keyTimes"];
+            animation.calculationMode = kCAAnimationLinear;
+            animation.duration = timing.duration;
+            animation.beginTime = timing.beginTime > 0 ? [layer convertTime:timing.beginTime fromLayer:self.proxy.view.layer] : 0;
+            animation.timingFunction = timing.timingFunction;
+            animation.speed = timing.speed;
+            animation.timeOffset = timing.timeOffset;
+            animation.fillMode = kCAFillModeBoth;
+            [layer addAnimation:animation forKey:[@"ti.draggable.follower." stringByAppendingString:keyPath]];
+        }
+    }
+}
+
 - (void)cancelFollowerAnimations
 {
     NSArray *followers = [self valueForKey:@"followers"];
@@ -1861,6 +2428,8 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
             view.alpha = presentationLayer.opacity;
         }
 
+        // A new pan/retarget owns this visible position, including Titanium layout.
+        [proxy layoutProperties]->top = TiDimensionDip(view.frame.origin.y);
         [view.layer removeAllAnimations];
     }
 }

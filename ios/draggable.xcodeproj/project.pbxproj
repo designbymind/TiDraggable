@@ -32,6 +32,7 @@
 		ED584010187F0C5400AA3A61 /* TiViewProxy+ViewProxyExtended.m in Sources */ = {isa = PBXBuildFile; fileRef = ED58400E187F0C5400AA3A61 /* TiViewProxy+ViewProxyExtended.m */; };
 		EDB9F4E31829500B009E1A17 /* TiDraggableGesture.h in Headers */ = {isa = PBXBuildFile; fileRef = EDB9F4E11829500B009E1A17 /* TiDraggableGesture.h */; };
 		EDB9F4E41829500B009E1A17 /* TiDraggableGesture.m in Sources */ = {isa = PBXBuildFile; fileRef = EDB9F4E21829500B009E1A17 /* TiDraggableGesture.m */; };
+		D54900000000000000000001 /* TiDraggableDragSurface.m in Sources */ = {isa = PBXBuildFile; fileRef = D54900000000000000000002 /* TiDraggableDragSurface.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -57,6 +58,8 @@
 		ED58400E187F0C5400AA3A61 /* TiViewProxy+ViewProxyExtended.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = "TiViewProxy+ViewProxyExtended.m"; path = "Classes/TiViewProxy+ViewProxyExtended.m"; sourceTree = "<group>"; };
 		EDB9F4E11829500B009E1A17 /* TiDraggableGesture.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = TiDraggableGesture.h; path = Classes/TiDraggableGesture.h; sourceTree = "<group>"; };
 		EDB9F4E21829500B009E1A17 /* TiDraggableGesture.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; name = TiDraggableGesture.m; path = Classes/TiDraggableGesture.m; sourceTree = "<group>"; };
+		D54900000000000000000002 /* TiDraggableDragSurface.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = Classes/TiDraggableDragSurface.m; sourceTree = "<group>"; };
+		D54900000000000000000003 /* TiDraggableDragSurface.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Classes/TiDraggableDragSurface.h; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -103,6 +106,8 @@
 			children = (
 				ED58400D187F0C5400AA3A61 /* TiViewProxy+ViewProxyExtended.h */,
 				ED58400E187F0C5400AA3A61 /* TiViewProxy+ViewProxyExtended.m */,
+				D54900000000000000000003 /* TiDraggableDragSurface.h */,
+				D54900000000000000000002 /* TiDraggableDragSurface.m */,
 				EDB9F4E11829500B009E1A17 /* TiDraggableGesture.h */,
 				EDB9F4E21829500B009E1A17 /* TiDraggableGesture.m */,
 				24DE9E0F11C5FE74003F90F6 /* TiDraggableModuleAssets.h */,
@@ -209,6 +214,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D54900000000000000000001 /* TiDraggableDragSurface.m in Sources */,
 				EDB9F4E41829500B009E1A17 /* TiDraggableGesture.m in Sources */,
 				ED584010187F0C5400AA3A61 /* TiViewProxy+ViewProxyExtended.m in Sources */,
 				24DD6CFA1134B3F500162E58 /* TiDraggableModule.m in Sources */,

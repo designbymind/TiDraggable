@@ -38,9 +38,13 @@
 #import "TiUtils.h"
 #import "TiUIView.h"
 #import "TiViewProxy.h"
+#import "TiDraggableDragSurface.h"
 
-@interface TiDraggableGesture : TiProxy<TiProxyObserver, UIGestureRecognizerDelegate, TiAnimationDelegate>
+@interface TiDraggableGesture : TiProxy<TiProxyObserver, UIGestureRecognizerDelegate, TiAnimationDelegate, TiDraggableDragSurfaceTarget>
 {
+    NSHashTable *_motionParticipants;
+    NSMapTable *_dragSurfaces;
+    UIPanGestureRecognizer *_activePan;
     CGPoint touchStart;
     CGPoint touchStartCenter;
     CGPoint touchEnd;
@@ -60,8 +64,27 @@
     NSMutableSet *_passThroughFollowerViews;
     NSMutableDictionary *_lastDetentProgressValues;
     CADisplayLink *_detentProgressDisplayLink;
+    CADisplayLink *_scrollTopDisplayLink;
+    BOOL _scrollTopAwaitingLayout;
+    NSUInteger _scrollTopStableFrames;
+    CGFloat _scrollTopLastInset;
+    CGFloat _scrollTopBoundary;
+    BOOL _scrollTopSynchronized;
+    BOOL _scrollTopHasOverride;
+    CGFloat _scrollTopSynchronizedOffset;
+    CFTimeInterval _scrollTopSpringEndTime;
+    UIScrollView *_edgeEffectScrollView;
+    BOOL _edgeEffectWasHidden;
     NSUInteger _detentProgressTrackingGeneration;
 }
+
+- (BOOL)supportsButtonDragSurfaces; // Native coordinator capability; no module linking required.
+- (void)addDragSurface:(id)args;
+- (void)removeDragSurface:(id)args;
+
+- (void)addMotionParticipant:(id)args;
+- (void)removeMotionParticipant:(id)args;
+- (void)synchronizeMotionParticipant:(id)args;
 
 - (id)initWithProxy:(TiViewProxy*)proxy andOptions:(NSDictionary*)options;
 
