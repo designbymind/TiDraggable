@@ -79,9 +79,36 @@ static UIImageView *TiDraggableImageSubview(UIView *view)
     return nil;
 }
 
-// Progress events clamp at 1 before the spring stops. Follow the presented
-// photo on those last native frames even if JavaScript receives no new progress.
+static char TiDraggablePreparedImageKey;
+
+// Core Animation decodes an image lazily, on the main thread, the first time its
+// layer is committed visibly. For a large photo that stalls the shared transition
+// for a hundred milliseconds or more, so decode the destination ahead of time.
+static void TiDraggablePrepareImageForDisplay(UIImageView *imageView)
+{
+    UIImage *image = imageView.image;
+    if (image == nil || objc_getAssociatedObject(imageView, &TiDraggablePreparedImageKey) == image) return;
+    objc_setAssociatedObject(imageView, &TiDraggablePreparedImageKey, image, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (@available(iOS 15.0, *))
+    {
+        [image prepareForDisplayWithCompletionHandler:^(UIImage *prepared) {
+            if (prepared == nil) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                // Skip if the image view has since been given another image.
+                if (imageView.image != image) return;
+                objc_setAssociatedObject(imageView, &TiDraggablePreparedImageKey, prepared, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                imageView.image = prepared;
+            });
+        }];
+    }
+}
+
+// Progress events arrive far less often than display frames, and the destination
+// can move independently of the sheet (the scroll view pins its content below the
+// status bar). Follow the presented photo on every native frame while tracking,
+// using the latest travel JavaScript supplied.
 @interface TiDraggableImageFollower : NSObject
+@property (nonatomic, assign) CGFloat travel;
 - (instancetype)initWithMover:(UIView *)mover destination:(UIView *)destination;
 - (void)stop;
 @end
@@ -114,7 +141,7 @@ static UIImageView *TiDraggableImageSubview(UIView *view)
         [self stop];
         return;
     }
-    TiDraggableAlignSharedImage(mover, destination, 1.0);
+    TiDraggableAlignSharedImage(mover, destination, self.travel);
 }
 
 - (void)stop
@@ -254,7 +281,7 @@ static void TiDraggableStopImageFollower(UIView *mover)
                 return;
             }
 
-            if (travel < 1.0) TiDraggableStopImageFollower(mover);
+            TiDraggablePrepareImageForDisplay(TiDraggableImageSubview(destination));
             if (destination.window == mover.window && viewport.window == mover.window &&
                 !CGRectIsEmpty(destination.bounds) && !CGRectIsEmpty(mover.bounds))
             {
@@ -264,12 +291,14 @@ static void TiDraggableStopImageFollower(UIView *mover)
                     return;
 
                 TiDraggableAlignSharedImage(mover, destination, travel);
-                if (travel == 1.0 && objc_getAssociatedObject(mover, &TiDraggableImageFollowerKey) == nil)
+                TiDraggableImageFollower *follower = objc_getAssociatedObject(mover, &TiDraggableImageFollowerKey);
+                if (follower == nil)
                 {
-                    TiDraggableImageFollower *follower = [[TiDraggableImageFollower alloc] initWithMover:mover destination:destination];
+                    follower = [[TiDraggableImageFollower alloc] initWithMover:mover destination:destination];
                     objc_setAssociatedObject(mover, &TiDraggableImageFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     [follower release];
                 }
+                follower.travel = travel;
             }
 
             // Keep a single image visible, including before the target lays out.

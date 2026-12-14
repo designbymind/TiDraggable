@@ -321,7 +321,7 @@ if (!showingSource) Draggable.updateSharedImageTransition({ ...photos, phase: 'r
 Draggable.updateSharedImageTransition({ ...photos, phase: 'finish', viewportOpacity: 1 });
 ```
 
-At full travel, `track` follows the rendered destination frame until the caller finishes or cancels, even when detent progress has already clamped to 1. It returns false when the laid-out destination is offscreen. `finish` swaps to the destination and stops tracking. A destination that is still loading can display the decoded source image until its own loader completes. `reset` cancels tracking, restores both images' opacity and clears the mover transform. Call it on cancellation and before tearing down the views.
+`track` follows the rendered destination frame on every display frame, using the most recent `travel`, until the caller finishes or cancels, even when detent progress has already clamped to 1 or progress events arrive less often than frames (4.13.1+; earlier versions followed only at full travel). It also decodes the destination image in the background (iOS 15+), so Core Animation does not decode it on the main thread during the transition. It returns false when the laid-out destination is offscreen. `finish` swaps to the destination and stops tracking. A destination that is still loading can display the decoded source image until its own loader completes. `reset` cancels tracking, restores both images' opacity and clears the mover transform. Call it on cancellation and before tearing down the views.
 
 ### Scroll Content Top Spring
 
