@@ -287,6 +287,20 @@ mainWindow.add(policyButtons);
 
 mainWindow.open();
 
+// Opt in to a full-size, transparent overlay with one touchable button.
+// Try this alongside the sheet to verify that touches still reach the views underneath.
+if (Ti.App.Properties.getBool('demoOverlayTouchRegions', false)) {
+	var overlay = Ti.UI.createView({ width: Ti.UI.FILL, height: Ti.UI.FILL, zIndex: 10 });
+	var closeOverlay = Ti.UI.createButton({ title: 'Close overlay', top: 90, left: 16, width: 140, height: 44 });
+	overlay.add(closeOverlay);
+	mainWindow.add(overlay);
+	Draggable.setTouchRegions(overlay, [closeOverlay]);
+	closeOverlay.addEventListener('click', function () {
+		Draggable.setTouchRegions(overlay, null);
+		mainWindow.remove(overlay);
+	});
+}
+
 // Optional native motion participants (4.8.0+):
 // searchCoordinator.attach({ window: mainWindow, host: host, sheet: sheet,
 //   motionDriver: sheet.draggable, contentView: searchControls });

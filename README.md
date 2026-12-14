@@ -2,6 +2,12 @@
 
 An enhanced fork of the original [TiDraggable](https://github.com/pec1985/TiDraggable) module by [Pedro](http://twitter.com/pecdev) [Enrique](https://github.com/pec1985), allows for simple creation of "draggable" views.
 
+## Overlay touch regions (iOS 4.11.0+)
+
+Use `Draggable.setTouchRegions(overlay, [card, actionButton])` on an overlay above interactive content. The overlay keeps its frame. Touches outside the supplied views' current bounds pass through to the views underneath. Touches inside use the overlay's normal hit testing and gestures. Regions must be descendant views of the overlay. Hidden and detached regions are ignored.
+
+Pass `null` as the second argument to restore normal hit testing (including on teardown), or pass an empty array to pass through all touches. Existing touches keep their original target.
+
 ## New in iOS 4.10.0
 
 External drag surfaces can now opt buttons into vertical sheet dragging with `allowButtonDrags: true`. Taps remain button actions; a recognized vertical drag cancels the action and moves the sheet. Other controls, horizontal gestures and active text editing retain their existing protections.

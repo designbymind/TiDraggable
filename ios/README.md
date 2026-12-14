@@ -71,6 +71,12 @@ Sheet and follower target layout positions are persisted when the native spring 
 
 `ios/tests/follower_handoff.js` (relative to the repository root) is an isolated Titanium runtime fixture. Call its exported `run()` from a test app to exercise parent relayout during collapse and an interrupted release; it reports `[FollowerHandoff]` results without using application data.
 
+## Overlay touch regions (iOS 4.11.0+)
+
+Use `Draggable.setTouchRegions(overlay, [card, actionButton])` on an overlay above interactive content. The overlay keeps its frame. Touches outside the supplied views' current bounds pass through to the views underneath. Touches inside use the overlay's normal hit testing and gestures. Regions must be descendant views of the overlay. Hidden and detached regions are ignored.
+
+Pass `null` as the second argument to restore normal hit testing (including on teardown), or pass an empty array to pass through all touches. Existing touches keep their original target.
+
 ## Button drag surfaces (4.10.0)
 
 `view.draggable.addDragSurface({ view: externalView, allowUnfocusedTextInput: true, allowButtonDrags: true })` opts buttons into vertical sheet dragging. The default is `false`. Button taps are delivered on release; a recognized vertical pan cancels the button action. Button tap/hold recognizers yield to vertical intent. Sliders, switches, segmented controls, horizontal motion, first-responder editing and the driver's existing enabled/keyboard locks remain excluded. Removing the surface removes the owned recognizer and its gesture dependencies.

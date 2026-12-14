@@ -40,6 +40,8 @@
 #import "TiViewProxy.h"
 #import "TiDraggableDragSurface.h"
 
+void TiDraggableSetTouchRegions(UIView *view, NSArray<UIView *> *regions);
+
 @interface TiDraggableGesture : TiProxy<TiProxyObserver, UIGestureRecognizerDelegate, TiAnimationDelegate, TiDraggableDragSurfaceTarget>
 {
     NSHashTable *_motionParticipants;

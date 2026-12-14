@@ -2,6 +2,12 @@
 
 An enhanced fork of the original [TiDraggable](https://github.com/pec1985/TiDraggable) module by [Pedro](http://twitter.com/pecdev) [Enrique](https://github.com/pec1985), allows for simple creation of "draggable" views.
 
+## Overlay touch regions (iOS 4.11.0+)
+
+Use `Draggable.setTouchRegions(overlay, [card, actionButton])` on an overlay above interactive content. The overlay keeps its frame. Touches outside the supplied views' current bounds pass through to the views underneath. Touches inside use the overlay's normal hit testing and gestures. Regions must be descendant views of the overlay. Hidden and detached regions are ignored.
+
+Pass `null` as the second argument to restore normal hit testing (including on teardown), or pass an empty array to pass through all touches. Existing touches keep their original target.
+
 ## New in iOS 4.10.0
 
 External drag surfaces can now opt buttons into vertical sheet dragging with `allowButtonDrags: true`. Taps remain button actions; a recognized vertical drag cancels the action and moves the sheet. Other controls, horizontal gestures and active text editing retain their existing protections.
@@ -284,6 +290,7 @@ sheet.draggable.setConfig('scrollHandoff.suppressScrollMomentum', true);
 - `topTolerance` (`Number`, default `1`) — Content and sheet top-edge tolerance in points.
 - `suppressScrollMomentum` (`Boolean`, default `false`) — When an upward gesture that began inside the scrolling view is owned by the sheet and targets a higher detent, cancels the scrolling view's residual flick momentum and keeps its content at the adjusted top offset. Normal scrolling and deceleration remain unchanged when the scrolling view owns the gesture.
 - `scrollEnabledByDetent` (`Object`, optional) — Maps detent names to scrolling booleans. A `false` entry disables native scrolling and pins the content to its current adjusted top, including during a drag and release from that detent. Scrolling stays disabled until the destination settles; moving into a disabled detent locks it as settling begins. A `true` entry enables scrolling subject to the normal sheet handoff rules. Omitted names use the scrolling state captured before this policy took control.
+- `topBoundaryEasingDistance` (`Number`, optional, default `0`) — Rounds the scroll content's arrival at the safe-area boundary during upward animated settling. The easing zone is centered on the boundary and shortened as needed to preserve the starting and resting offsets. A value of `32` starts easing up to 32 points before the boundary. An active `topSpring` takes precedence.
 - `topSpring` (`Object`, optional) — Adds a small, bounded overshoot when upward animated expansion brings content to its adjusted top boundary. Disabled by default; see below for independent timing and damping.
 - `dismissThreshold` (`Number`, default `120`) — Downward distance required for the `dismiss` policy.
 - `dismissDetent` (`String`) — Named dismissal target. Defaults to the largest configured detent.
@@ -293,6 +300,28 @@ With suppression enabled, the adjusted top is recalculated throughout the sheet'
 For example, `scrollEnabledByDetent: { collapsed: false, middle: true, expanded: true }` keeps the table at its adjusted top while collapsed and throughout the transition out of collapsed. The destination's setting takes effect before `detentchange` fires. Update entries at runtime with `sheet.draggable.setConfig('scrollHandoff.scrollEnabledByDetent.collapsed', false)`. Remove the policy with `sheet.draggable.setConfig('scrollHandoff.scrollEnabledByDetent', null)` to restore the original native scrolling state; removing the handoff or gesture also restores it.
 
 The module does not remove the sheet automatically. Handle the `dismiss` event to close, hide, or recycle it after the native motion completes.
+
+### Shared image handoff (iOS 4.13.0+)
+
+`Draggable.updateSharedImageTransition(options)` aligns a compact image to the same image inside a moving scroll view. Supply `mover` (the compact image's untransformed container), `source` and `destination` (ImageViews for the same picture), and `viewport` (the scroll view's Titanium view). All views should be in the same window. Pass the destination's original `destinationOpacity` if it differs from 1, and optionally pass `viewportOpacity` to update the scroll view's opacity in the same native transaction.
+
+For example, in the upward detent progress callback:
+
+```js
+const photos = { mover: compactPhotoWrapper, source: compactPhoto, destination: tablePhoto, viewport: table };
+const showingSource = Draggable.updateSharedImageTransition({
+    ...photos,
+    phase: 'track',
+    travel: Math.min(1, progress / 0.76),
+    viewportOpacity: Math.min(1, progress / 0.9)
+});
+if (!showingSource) Draggable.updateSharedImageTransition({ ...photos, phase: 'reset' });
+
+// Once the card has settled at the expanded detent:
+Draggable.updateSharedImageTransition({ ...photos, phase: 'finish', viewportOpacity: 1 });
+```
+
+At full travel, `track` follows the rendered destination frame until the caller finishes or cancels, even when detent progress has already clamped to 1. It returns false when the laid-out destination is offscreen. `finish` swaps to the destination and stops tracking. A destination that is still loading can display the decoded source image until its own loader completes. `reset` cancels tracking, restores both images' opacity and clears the mover transform. Call it on cancellation and before tearing down the views.
 
 ### Scroll Content Top Spring
 

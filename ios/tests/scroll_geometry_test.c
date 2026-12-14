@@ -33,6 +33,23 @@ int main(void)
     assert(TiDraggableTopOffsetForVisibleViewport(16, 116, 0) == -132);
     assert(TiDraggableTopOffsetForVisibleViewport(16, 116, 752) == -16);
     assert(TiDraggableTopOffsetForVisibleViewport(40, 116, 0) == -156);
+
+    const double boundary = 62.0;
+    const double easingDistance = 32.0;
+    assert(TiDraggableEasedTopOffset(0, boundary, 94, easingDistance) == 0);
+    assert(TiDraggableEasedTopOffset(0, boundary, 62, easingDistance) == -8);
+    assert(TiDraggableEasedTopOffset(0, boundary, 30, easingDistance) == -32);
+    assert(TiDraggableEasedTopOffset(0, boundary, 50, 0) == -12);
+    double previousContentTop = 94.0;
+    for (double top = 93.5; top >= 0; top -= 0.5)
+    {
+        double contentTop = top - TiDraggableEasedTopOffset(0, boundary, top, easingDistance);
+        assert(contentTop >= boundary);
+        assert(contentTop <= previousContentTop);
+        assert(previousContentTop - contentTop <= 0.5);
+        previousContentTop = contentTop;
+    }
+    assert(previousContentTop == boundary);
     const double ratios[] = { 0.01, 0.3, 0.8, 0.9999, 1.0 };
     const double durations[] = { 0.05, 0.32, 3.0 };
     for (unsigned ratio = 0; ratio < 5; ratio++)

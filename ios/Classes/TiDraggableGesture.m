@@ -44,11 +44,37 @@
 
 static const void *kTiDraggableLockedAxisKey = &kTiDraggableLockedAxisKey;
 static const void *kTiDraggableFollowerInteractionKey = &kTiDraggableFollowerInteractionKey;
+static const void *kTiDraggableTouchRegionsKey = &kTiDraggableTouchRegionsKey;
+static const void *kTiDraggableFollowerPassThroughKey = &kTiDraggableFollowerPassThroughKey;
 static const void *kTiDraggableFollowerOriginalClassKey = &kTiDraggableFollowerOriginalClassKey;
 static void *kTiDraggableContentOffsetContext = &kTiDraggableContentOffsetContext;
 
+static BOOL TiDraggablePointIsInTouchRegion(UIView *view, UIView *region, CGPoint point)
+{
+    if (region == view || ![region isDescendantOfView:view])
+    {
+        return NO;
+    }
+    for (UIView *ancestor = region; ancestor != view; ancestor = ancestor.superview)
+    {
+        if (ancestor.hidden || ancestor.alpha < 0.01)
+        {
+            return NO;
+        }
+    }
+    return CGRectContainsPoint(region.bounds, [region convertPoint:point fromView:view]);
+}
+
 static UIView *TiDraggableFollowerPassThroughHitTest(id view, SEL selector, CGPoint point, UIEvent *event)
 {
+    NSArray<UIView *> *regions = objc_getAssociatedObject(view, kTiDraggableTouchRegionsKey);
+    if (regions != nil && [regions indexOfObjectPassingTest:^BOOL(UIView *region, NSUInteger index, BOOL *stop) {
+        return TiDraggablePointIsInTouchRegion(view, region, point);
+    }] == NSNotFound)
+    {
+        return nil;
+    }
+
     Class currentClass = object_getClass(view);
     struct objc_super superInfo = {
         .receiver = view,
@@ -56,7 +82,8 @@ static UIView *TiDraggableFollowerPassThroughHitTest(id view, SEL selector, CGPo
     };
     UIView *hitView = ((UIView *(*)(struct objc_super *, SEL, CGPoint, UIEvent *))objc_msgSendSuper)(&superInfo, selector, point, event);
 
-    return hitView == view ? nil : hitView;
+    BOOL followerPassThrough = [objc_getAssociatedObject(view, kTiDraggableFollowerPassThroughKey) boolValue];
+    return followerPassThrough && hitView == view ? nil : hitView;
 }
 
 static Class TiDraggableFollowerPassThroughSubclass(Class originalClass)
@@ -99,8 +126,10 @@ static Class TiDraggableFollowerPassThroughSubclass(Class originalClass)
     return class_getSuperclass(subclass) == originalClass ? subclass : Nil;
 }
 
-static void TiDraggableSetFollowerPassThroughTouches(UIView *view, BOOL enabled)
+static void TiDraggableUpdatePassThroughClass(UIView *view)
 {
+    BOOL enabled = objc_getAssociatedObject(view, kTiDraggableTouchRegionsKey) != nil
+        || [objc_getAssociatedObject(view, kTiDraggableFollowerPassThroughKey) boolValue];
     Class originalClass = (Class)objc_getAssociatedObject(view, kTiDraggableFollowerOriginalClassKey);
 
     if (enabled)
@@ -127,6 +156,22 @@ static void TiDraggableSetFollowerPassThroughTouches(UIView *view, BOOL enabled)
         object_setClass(view, originalClass);
         objc_setAssociatedObject(view, kTiDraggableFollowerOriginalClassKey, nil, OBJC_ASSOCIATION_ASSIGN);
     }
+}
+
+static void TiDraggableSetFollowerPassThroughTouches(UIView *view, BOOL enabled)
+{
+    objc_setAssociatedObject(view, kTiDraggableFollowerPassThroughKey, enabled ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    TiDraggableUpdatePassThroughClass(view);
+}
+
+void TiDraggableSetTouchRegions(UIView *view, NSArray<UIView *> *regions)
+{
+    if (view == nil)
+    {
+        return;
+    }
+    objc_setAssociatedObject(view, kTiDraggableTouchRegionsKey, regions, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    TiDraggableUpdatePassThroughClass(view);
 }
 
 typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
@@ -1440,6 +1485,17 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         viewportTop <= _scrollTopBoundary;
     NSTimeInterval arrival = -1.0;
     CGFloat previousTop = viewportTop + from - modelPosition;
+    CGFloat easingDistance = 0.0;
+    if (!enablesTopSpring && from > to && [handoff isKindOfClass:[NSDictionary class]])
+    {
+        CGFloat requestedDistance = [TiUtils floatValue:[handoff objectForKey:@"topBoundaryEasingDistance"] def:0.0f];
+        // Keep the first and last frames at the existing offsets, even when a
+        // gesture releases inside the requested easing zone.
+        CGFloat targetTop = viewportTop + to - modelPosition;
+        CGFloat room = MIN(previousTop - _scrollTopBoundary, _scrollTopBoundary - MAX(viewportTop, targetTop));
+        easingDistance = isfinite(requestedDistance) ? MAX(0.0, MIN(requestedDistance, room)) : 0.0;
+    }
+
     if (enablesTopSpring && previousTop <= _scrollTopBoundary) arrival = 0.0;
 
     NSUInteger samples = MIN(2400, MAX(2, (NSUInteger)ceil(spring.duration * 240.0)));
@@ -1458,7 +1514,7 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
         }
         previousTop = visibleTop;
         CGFloat offset = index == samples ? _scrollTopSynchronizedOffset
-            : TiDraggableTopOffsetForVisibleViewport(inset, _scrollTopBoundary, viewportTop + position - modelPosition);
+            : TiDraggableEasedTopOffset(inset, _scrollTopBoundary, visibleTop, easingDistance);
         [values addObject:[NSValue valueWithCGPoint:CGPointMake(scrollView.contentOffset.x, offset)]];
         [times addObject:@(fraction)];
     }

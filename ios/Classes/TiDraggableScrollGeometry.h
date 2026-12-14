@@ -33,6 +33,18 @@ static inline double TiDraggableTopOffsetForVisibleViewport(double contentInset,
     return -contentInset - (overlap > 0.0 ? overlap : 0.0);
 }
 
+// Round the safe-area clamp with matching slopes at both ends of the zone.
+static inline double TiDraggableEasedTopOffset(double contentInset, double safeBoundary, double viewportTop,
+    double easingDistance)
+{
+    double overlap = safeBoundary - viewportTop;
+    if (!(easingDistance > 0.0) || fabs(overlap) >= easingDistance)
+        return TiDraggableTopOffsetForVisibleViewport(contentInset, safeBoundary, viewportTop);
+
+    double fraction = (overlap / easingDistance + 1.0) * 0.5;
+    return -contentInset - easingDistance * fraction * fraction;
+}
+
 // A bounded impulse response: positive offset lifts content above its resting
 // boundary. The last part smoothly reaches exact zero, even at low damping.
 static inline double TiDraggableTopSpringOffset(double distance, double duration, double damping, double time)

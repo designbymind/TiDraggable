@@ -36,9 +36,111 @@
 
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <QuartzCore/QuartzCore.h>
 #import "TiDraggableModule.h"
 #import "TiDraggableGesture.h"
 // #import "TiUIiOSNavWindowProxy.h"
+
+static CGRect TiDraggableVisibleRect(UIView *view, UIView *relativeTo)
+{
+    CALayer *source = view.layer.presentationLayer;
+    CALayer *target = relativeTo.layer.presentationLayer;
+    if (source == nil || target == nil)
+    {
+        source = view.layer;
+        target = relativeTo.layer;
+    }
+    return [source convertRect:source.bounds toLayer:target];
+}
+
+static void TiDraggableAlignSharedImage(UIView *mover, UIView *destination, CGFloat travel)
+{
+    CGRect bounds = mover.bounds;
+    if (CGRectIsEmpty(bounds) || CGRectIsEmpty(destination.bounds)) return;
+
+    CGRect end = TiDraggableVisibleRect(destination, mover.superview);
+    CGFloat x = CGRectGetMidX(end) - mover.center.x;
+    CGFloat y = CGRectGetMidY(end) - mover.center.y;
+    CGFloat scaleX = 1.0 + (CGRectGetWidth(end) / CGRectGetWidth(bounds) - 1.0) * travel;
+    CGFloat scaleY = 1.0 + (CGRectGetHeight(end) / CGRectGetHeight(bounds) - 1.0) * travel;
+    [UIView performWithoutAnimation:^{
+        mover.transform = CGAffineTransformMake(scaleX, 0.0, 0.0, scaleY, x * travel, y * travel);
+    }];
+}
+
+static UIImageView *TiDraggableImageSubview(UIView *view)
+{
+    if ([view isKindOfClass:[UIImageView class]]) return (UIImageView *)view;
+    for (UIView *child in view.subviews)
+    {
+        UIImageView *imageView = TiDraggableImageSubview(child);
+        if (imageView != nil) return imageView;
+    }
+    return nil;
+}
+
+// Progress events clamp at 1 before the spring stops. Follow the presented
+// photo on those last native frames even if JavaScript receives no new progress.
+@interface TiDraggableImageFollower : NSObject
+- (instancetype)initWithMover:(UIView *)mover destination:(UIView *)destination;
+- (void)stop;
+@end
+
+@implementation TiDraggableImageFollower {
+    NSPointerArray *_views;
+    CADisplayLink *_displayLink;
+}
+
+- (instancetype)initWithMover:(UIView *)mover destination:(UIView *)destination
+{
+    self = [super init];
+    if (self != nil)
+    {
+        _views = [[NSPointerArray weakObjectsPointerArray] retain];
+        [_views addPointer:mover];
+        [_views addPointer:destination];
+        _displayLink = [[CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)] retain];
+        [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    }
+    return self;
+}
+
+- (void)tick:(CADisplayLink *)displayLink
+{
+    UIView *mover = (UIView *)[_views pointerAtIndex:0];
+    UIView *destination = (UIView *)[_views pointerAtIndex:1];
+    if (mover.window == nil || mover.window != destination.window)
+    {
+        [self stop];
+        return;
+    }
+    TiDraggableAlignSharedImage(mover, destination, 1.0);
+}
+
+- (void)stop
+{
+    CADisplayLink *displayLink = _displayLink;
+    _displayLink = nil;
+    [displayLink invalidate];
+    [displayLink release];
+}
+
+- (void)dealloc
+{
+    [self stop];
+    [_views release];
+    [super dealloc];
+}
+@end
+
+static char TiDraggableImageFollowerKey;
+
+static void TiDraggableStopImageFollower(UIView *mover)
+{
+    if (mover == nil) return;
+    [objc_getAssociatedObject(mover, &TiDraggableImageFollowerKey) stop];
+    objc_setAssociatedObject(mover, &TiDraggableImageFollowerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 @implementation TiDraggableModule
 
@@ -69,6 +171,115 @@
         TiDraggableGesture *gesture = [[TiDraggableGesture alloc] initWithProxy:proxy andOptions:options];
         [gesture release];
     }
+}
+
+- (void)setTouchRegions:(id)args
+{
+    ENSURE_UI_THREAD_1_ARG(args);
+
+    TiViewProxy *proxy = nil;
+    ENSURE_ARG_AT_INDEX(proxy, args, 0, TiViewProxy);
+    id regionProxies = [args count] > 1 ? [args objectAtIndex:1] : nil;
+    if (IS_NULL_OR_NIL(regionProxies))
+    {
+        TiDraggableSetTouchRegions([proxy view], nil);
+        return;
+    }
+    ENSURE_TYPE(regionProxies, NSArray);
+
+    NSMutableArray<UIView *> *regions = [NSMutableArray arrayWithCapacity:[regionProxies count]];
+    for (id candidate in regionProxies)
+    {
+        ENSURE_TYPE(candidate, TiViewProxy);
+        if (candidate == proxy)
+        {
+            [NSException raise:NSInvalidArgumentException format:@"Touch regions must be descendant views of the overlay"];
+        }
+        UIView *region = [(TiViewProxy *)candidate view];
+        if (region != nil)
+        {
+            [regions addObject:region];
+        }
+    }
+    TiDraggableSetTouchRegions([proxy view], regions);
+}
+
+// Convert through the presentation tree so an animated scroll view's bounds
+// origin is included. Both layers must come from the same tree.
+- (NSNumber *)updateSharedImageTransition:(id)args
+{
+    NSDictionary *options = nil;
+    ENSURE_ARG_AT_INDEX(options, args, 0, NSDictionary);
+    TiViewProxy *moverProxy = [options objectForKey:@"mover"];
+    TiViewProxy *sourceProxy = [options objectForKey:@"source"];
+    TiViewProxy *destinationProxy = [options objectForKey:@"destination"];
+    TiViewProxy *viewportProxy = [options objectForKey:@"viewport"];
+    ENSURE_TYPE(moverProxy, TiViewProxy);
+    ENSURE_TYPE(sourceProxy, TiViewProxy);
+    ENSURE_TYPE(destinationProxy, TiViewProxy);
+    ENSURE_TYPE(viewportProxy, TiViewProxy);
+
+    NSString *phase = [TiUtils stringValue:[options objectForKey:@"phase"]];
+    CGFloat destinationOpacity = [TiUtils floatValue:[options objectForKey:@"destinationOpacity"] def:1.0f];
+    CGFloat viewportOpacity = [TiUtils floatValue:[options objectForKey:@"viewportOpacity"] def:-1.0f];
+    CGFloat requestedTravel = [TiUtils floatValue:[options objectForKey:@"travel"] def:0.0f];
+    CGFloat travel = isfinite(requestedTravel) ? MAX(0.0, MIN(1.0, requestedTravel)) : 0.0;
+    __block BOOL showingSource = NO;
+    TiThreadPerformOnMainThread(^{
+        UIView *mover = [moverProxy view];
+        UIView *source = [sourceProxy view];
+        UIView *destination = [destinationProxy view];
+        UIView *viewport = [viewportProxy view];
+        [UIView performWithoutAnimation:^{
+            if ([phase isEqualToString:@"finish"])
+            {
+                TiDraggableStopImageFollower(mover);
+                // Both views represent the same photo. Use the decoded source
+                // image if the destination's regular loader is still pending.
+                UIImageView *destinationImage = TiDraggableImageSubview(destination);
+                if (destinationImage.image == nil)
+                    destinationImage.image = TiDraggableImageSubview(source).image;
+                destination.alpha = destinationOpacity;
+                if (viewportOpacity >= 0.0) viewport.alpha = MIN(1.0, viewportOpacity);
+                source.alpha = 0.0;
+                mover.transform = CGAffineTransformIdentity;
+                return;
+            }
+            if (![phase isEqualToString:@"track"] || mover.window == nil)
+            {
+                TiDraggableStopImageFollower(mover);
+                destination.alpha = destinationOpacity;
+                source.alpha = 1.0;
+                mover.transform = CGAffineTransformIdentity;
+                return;
+            }
+
+            if (travel < 1.0) TiDraggableStopImageFollower(mover);
+            if (destination.window == mover.window && viewport.window == mover.window &&
+                !CGRectIsEmpty(destination.bounds) && !CGRectIsEmpty(mover.bounds))
+            {
+                CGRect visiblePhoto = TiDraggableVisibleRect(destination, viewport);
+                CALayer *visibleViewport = viewport.layer.presentationLayer ?: viewport.layer;
+                if (!CGRectContainsRect(CGRectInset(visibleViewport.bounds, -1.0, -1.0), visiblePhoto))
+                    return;
+
+                TiDraggableAlignSharedImage(mover, destination, travel);
+                if (travel == 1.0 && objc_getAssociatedObject(mover, &TiDraggableImageFollowerKey) == nil)
+                {
+                    TiDraggableImageFollower *follower = [[TiDraggableImageFollower alloc] initWithMover:mover destination:destination];
+                    objc_setAssociatedObject(mover, &TiDraggableImageFollowerKey, follower, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [follower release];
+                }
+            }
+
+            // Keep a single image visible, including before the target lays out.
+            destination.alpha = 0.0;
+            if (viewportOpacity >= 0.0) viewport.alpha = MIN(1.0, viewportOpacity);
+            source.alpha = 1.0;
+            showingSource = YES;
+        }];
+    }, YES);
+    return @(showingSource);
 }
 
 - (id)createProxy:(NSArray*)args forName:(NSString*)name context:(id<TiEvaluator>)context
