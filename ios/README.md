@@ -6,9 +6,11 @@ An enhanced fork of the original [TiDraggable](https://github.com/pec1985/TiDrag
 
 In your `tiapp.xml` file add the following to the `modules` node:
 
-	<module version="4.10.0">ti.draggable</module>
+	<module version="4.14.0">ti.draggable</module>
 
 ## Usage
+
+Version 4.14.0 adds `scrollHandoff.preserveTopEdgeEffect` (default `false`). Set it to `true` to keep UIKit's existing top edge effect visibility during sheet dragging and settling, including behind sticky section headers. An originally hidden effect stays hidden. Existing consumers retain temporary suppression when the option is omitted.
 
 Version 4.10.0 adds opt-in button dragging on external drag surfaces with `allowButtonDrags: true`. It includes native motion participants, follower trajectory/layout corrections, and the scroll-content improvements below. See the root README for the complete API and examples.
 
@@ -16,7 +18,7 @@ Version 4.6.0 adds opt-in scroll-momentum suppression, per-detent scrolling poli
 
 The table's adjusted top offset is maintained through native settling and the final safe-area layout updates. This also works without progress listeners and during programmatic moves that do not request progress events.
 
-On iOS 26 and newer, the native top edge effect is temporarily hidden during sheet movement and restored to its prior visibility after layout settles. The existing bounds-based inset correction remains in use; rows and headers are not individually animated.
+On iOS 26 and newer, unless `scrollHandoff.preserveTopEdgeEffect` is `true`, the native top edge effect is temporarily hidden during sheet movement and restored to its prior visibility after layout settles. The existing bounds-based inset correction remains in use; rows and headers are not individually animated.
 
 Version 4.7.0 adds optional `scrollHandoff.topSpring`: a bounded lift above that boundary, then a return to the exact same resting position. Configure `enabled`, `maxDistance` (points), `duration` (seconds) and `damping` independently of the sheet's detent spring. It is disabled by default; see the root README for the full configuration and lifecycle behavior.
 

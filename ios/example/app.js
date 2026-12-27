@@ -138,6 +138,7 @@ var sheet = Draggable.createView({
 			view: tableView,
 			atTopBehavior: 'drag',
 			suppressScrollMomentum: true,
+			preserveTopEdgeEffect: true, // Opt in to retaining UIKit's backdrop; defaults to false.
 			topSpring: { enabled: true, maxDistance: 6, duration: 0.32, damping: 0.8 },
 			scrollEnabledByDetent: { collapsed: false, middle: true, expanded: true },
 			dismissThreshold: 120,
