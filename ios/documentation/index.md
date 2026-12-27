@@ -2,6 +2,10 @@
 
 An enhanced fork of the original [TiDraggable](https://github.com/pec1985/TiDraggable) module by [Pedro](http://twitter.com/pecdev) [Enrique](https://github.com/pec1985), allows for simple creation of "draggable" views.
 
+## New in iOS 4.14.0
+
+Set `scrollHandoff.preserveTopEdgeEffect: true` to leave the coordinated scroll view's native top edge effect under UIKit's control during interactive dragging and detent settling. This keeps its backdrop available behind sticky section headers. The option defaults to `false`, preserving temporary suppression for existing consumers; it never forces an originally hidden effect to become visible.
+
 ## Overlay touch regions (iOS 4.11.0+)
 
 Use `Draggable.setTouchRegions(overlay, [card, actionButton])` on an overlay above interactive content. The overlay keeps its frame. Touches outside the supplied views' current bounds pass through to the views underneath. Touches inside use the overlay's normal hit testing and gestures. Regions must be descendant views of the overlay. Hidden and detached regions are ignored.
@@ -16,7 +20,7 @@ This version also includes native motion participants, external drag surfaces, f
 
 ## New in iOS 4.7.0
 
-Opt-in `scrollHandoff.topSpring` adds a small overshoot when upward expansion brings the table content to its top boundary, followed by a return to the same inset position. Its duration, damping and maximum travel are independent of the sheet's spring. The native top edge effect stays hidden through both animations. Existing fixed-boundary behavior remains the default.
+Opt-in `scrollHandoff.topSpring` adds a small overshoot when upward expansion brings the table content to its top boundary, followed by a return to the same inset position. Its duration, damping and maximum travel are independent of the sheet's spring. By default, the native top edge effect stays hidden through both animations; `preserveTopEdgeEffect: true` leaves its visibility unchanged. Existing fixed-boundary behavior remains the default.
 
 ## Inset Settling Correction
 
@@ -24,7 +28,7 @@ The sheet can expand to the device's top while its inner content settles at `-ad
 
 During expansion, content travels with the sheet until it reaches that inset boundary, then stays there while the sheet continues upward. The content-offset animation shares the sheet's native spring timing rather than chasing it one frame at a time or scrolling into place afterward. The same boundary applies to direct sheet dragging, including when the table's adjusted inset has not yet updated because scrolling is disabled.
 
-On iOS 26 and newer, the coordinated scroll view's native top edge effect is temporarily hidden while the sheet is dragged or changes detents. Its previous visibility is restored after the bounds compensation is removed and layout settles, or when the gesture hands control back to scrolling. Cancellation, configuration changes and teardown also restore the effect. Other edge effects and the application's inset settings are unchanged.
+On iOS 26 and newer, unless `scrollHandoff.preserveTopEdgeEffect` is `true`, the coordinated scroll view's native top edge effect is temporarily hidden while the sheet is dragged or changes detents. Its previous visibility is restored after the bounds compensation is removed and layout settles, or when the gesture hands control back to scrolling. Cancellation, configuration changes and teardown also restore the effect. Other edge effects and the application's inset settings are unchanged.
 
 This correction covers animated and non-animated detent changes. Content that was already scrolled is preserved unless the destination's scrolling policy requires it to return to the top. No application inset changes or status-bar taps are required.
 
@@ -35,10 +39,10 @@ This correction covers animated and non-animated detent changes. Content that wa
 - Opt-in `collapsedBounce` adds progressively stronger pull resistance below the collapsed boundary and a native spring-back on release or cancellation. It is ignored while the dismiss policy is selected.
 - The existing detents, follower views, axis locking, and interactive/programmatic detent progress APIs remain available. The new options are disabled or unset by default.
 
-Use the built `ios/dist/ti.draggable-iphone-4.10.0.zip`, or an archive from [GitHub Releases](https://github.com/designbymind/TiDraggable/releases), and install the matching version into your Titanium module directory. For 4.10.0, add:
+Use the built `ios/dist/ti.draggable-iphone-4.14.0.zip`, or an archive from [GitHub Releases](https://github.com/designbymind/TiDraggable/releases), and install the matching version into your Titanium module directory. For 4.14.0, add:
 
 ```xml
-<module platform="iphone" version="4.10.0">ti.draggable</module>
+<module platform="iphone" version="4.14.0">ti.draggable</module>
 ```
 
 This iOS package requires Titanium SDK 13.2.0.GA or newer. The 4.6.0 additions apply to iOS; Android source is unchanged.
@@ -288,6 +292,7 @@ sheet.draggable.setConfig('scrollHandoff.suppressScrollMomentum', true);
 - `dismiss` — Uses the same native handoff as `drag`, then targets `dismissDetent` and emits `dismiss` when the release passes `dismissThreshold` or `detentVelocityThreshold`.
 - `top` (`Number`) — Optional expanded sheet position used for handoff when no detents are configured. Otherwise the smallest detent or `minTop` is used.
 - `topTolerance` (`Number`, default `1`) — Content and sheet top-edge tolerance in points.
+- `preserveTopEdgeEffect` (`Boolean`, default `false`, iOS 26+, module 4.14.0+) — Leaves the coordinated scroll view's existing top edge effect visibility unchanged during direct dragging, programmatic detent changes and content settling. Use this when the effect provides a backdrop behind sticky headers. With the option omitted or `false`, temporary suppression and restoration remain unchanged. Runtime changes use `sheet.draggable.setConfig('scrollHandoff.preserveTopEdgeEffect', true)`; existing configuration cleanup restores any effect previously hidden by the module.
 - `suppressScrollMomentum` (`Boolean`, default `false`) — When an upward gesture that began inside the scrolling view is owned by the sheet and targets a higher detent, cancels the scrolling view's residual flick momentum and keeps its content at the adjusted top offset. Normal scrolling and deceleration remain unchanged when the scrolling view owns the gesture.
 - `scrollEnabledByDetent` (`Object`, optional) — Maps detent names to scrolling booleans. A `false` entry disables native scrolling and pins the content to its current adjusted top, including during a drag and release from that detent. Scrolling stays disabled until the destination settles; moving into a disabled detent locks it as settling begins. A `true` entry enables scrolling subject to the normal sheet handoff rules. Omitted names use the scrolling state captured before this policy took control.
 - `topBoundaryEasingDistance` (`Number`, optional, default `0`) — Rounds the scroll content's arrival at the safe-area boundary during upward animated settling. The easing zone is centered on the boundary and shortened as needed to preserve the starting and resting offsets. A value of `32` starts easing up to 32 points before the boundary. An active `topSpring` takes precedence.
@@ -343,7 +348,7 @@ sheet.draggable.setConfig('scrollHandoff.topSpring', {
 
 Numeric values are clamped to these ranges. The spring animates the coordinated scroll view as a whole; it does not animate individual rows, section headers or footers. Configured insets and the logical top offset remain unchanged, and the final offset is exactly `-adjustedContentInset.top`. Downward transitions, non-animated moves, and content already scrolled away from the top retain their existing behavior.
 
-The native top edge effect remains hidden until both sheet movement and content settling finish. `detentchange` and `detentprogress` still describe the sheet; the content spring may finish afterward. Updating only `detentDuration`/`detentDamping` in `detentchange` does not cancel an active content spring. A new drag, detent transition, handoff/configuration change or teardown cancels the old content animation and restores normal ownership. Disable at runtime with `sheet.draggable.setConfig('scrollHandoff.topSpring.enabled', false)`.
+By default, the native top edge effect remains hidden until both sheet movement and content settling finish; `preserveTopEdgeEffect: true` leaves its visibility unchanged. `detentchange` and `detentprogress` still describe the sheet; the content spring may finish afterward. Updating only `detentDuration`/`detentDamping` in `detentchange` does not cancel an active content spring. A new drag, detent transition, handoff/configuration change or teardown cancels the old content animation and restores normal ownership. Disable at runtime with `sheet.draggable.setConfig('scrollHandoff.topSpring.enabled', false)`.
 
 Size the sheet so its bottom edge meets the window bottom at the expanded detent (`height: screenHeight - expandedTop`). Extra offscreen height also enlarges the native scroll view's viewport and can leave its final rows below the visible window.
 

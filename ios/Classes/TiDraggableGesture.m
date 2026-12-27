@@ -1408,6 +1408,13 @@ typedef NS_ENUM(NSInteger, TiDraggableVerticalPanOwner) {
 {
     if (@available(iOS 26.0, *))
     {
+        id handoff = [self valueForKey:@"scrollHandoff"];
+        if ([handoff isKindOfClass:[NSDictionary class]] &&
+            [TiUtils boolValue:[handoff objectForKey:@"preserveTopEdgeEffect"] def:NO])
+        {
+            [self restoreTopEdgeEffect];
+            return;
+        }
         UIScrollView *scrollView = _observedScrollView;
         if (_edgeEffectScrollView == scrollView) return;
         [self restoreTopEdgeEffect];
